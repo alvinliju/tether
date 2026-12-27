@@ -22,6 +22,7 @@ pub struct AgentConfig {
     pub node_id: Option<String>,
     pub tags: Vec<String>,
     pub max_concurrency: i32,
+    pub mem_per_job_mb: i64,
     pub max_load_per_core: f64,
     pub require_ac: bool,
     pub min_idle_secs: i64,
@@ -273,6 +274,57 @@ fn spawn_job_worker(
     });
 }
 
+/// Dynamically computes `(effective_max_concurrency, idle_eligible)` from live CPU
+/// load, free RAM, AC power, and user idle time. When `cfg.max_concurrency == 0`
+/// (auto mode), utilizes all free capacity while gently backing off if a desktop
+/// user is actively working.
+pub fn compute_dynamic_capacity(
+    metrics: &probe::HostMetrics,
+    active: i32,
+    cfg: &AgentConfig,
+    draining: bool,
+) -> (i32, bool) {
+    let cores = metrics.cpu_cores.max(1);
+    let target_load = (cores as f64) * cfg.max_load_per_core.max(0.1);
+    let cpu_headroom = (target_load - metrics.cpu_load_1m).floor().max(0.0) as i32;
+    let mem_per_job = cfg.mem_per_job_mb.max(128);
+    let mem_headroom = if metrics.mem_free_mb > 0 {
+        (metrics.mem_free_mb / mem_per_job) as i32
+    } else {
+        1
+    };
+
+    let mut ceiling = if cfg.max_concurrency > 0 {
+        cfg.max_concurrency
+    } else {
+        cores
+    };
+
+    // On interactive macOS desktops, stay snappy while the user is actively typing,
+    // and open up full capacity once idle for 60s+.
+    if cfg.max_concurrency <= 0 && metrics.os == "macos" && metrics.user_idle_secs < 60 {
+        ceiling = ceiling.min((cores / 4).max(1));
+    }
+
+    let additional = cpu_headroom.min(mem_headroom);
+    let effective_max = if cfg.max_concurrency > 0 {
+        cfg.max_concurrency
+    } else {
+        (active + additional).clamp(1, ceiling.max(1))
+    };
+
+    let power_ok = !cfg.require_ac || metrics.on_ac_power;
+    let user_ok = metrics.user_idle_secs >= cfg.min_idle_secs;
+    let resource_ok = if cfg.max_concurrency > 0 {
+        (metrics.cpu_load_1m / (cores as f64)) <= cfg.max_load_per_core && mem_headroom > 0
+    } else {
+        additional > 0 && active < effective_max
+    };
+
+    let idle_eligible = !draining && power_ok && user_ok && resource_ok;
+    (effective_max, idle_eligible)
+}
+
 async fn send_heartbeat(
     client: &Client,
     server_url: &str,
@@ -285,11 +337,9 @@ async fn send_heartbeat(
     let (metrics, (hostname, tailscale_ip)) =
         tokio::join!(probe::probe_host(), probe::local_tailscale_identity());
 
-    let load_per_core = metrics.cpu_load_1m / (metrics.cpu_cores.max(1) as f64);
-    let idle_eligible = !draining
-        && (!cfg.require_ac || metrics.on_ac_power)
-        && (load_per_core <= cfg.max_load_per_core)
-        && (metrics.user_idle_secs >= cfg.min_idle_secs);
+    let active = active_jobs.load(Ordering::SeqCst);
+    let (effective_max, idle_eligible) =
+        compute_dynamic_capacity(&metrics, active, cfg, draining);
 
     let status = if draining {
         NodeStatus::Draining.as_str().to_string()
@@ -311,8 +361,8 @@ async fn send_heartbeat(
         user_idle_secs: metrics.user_idle_secs,
         installed_runners: metrics.installed_runners,
         tags: cfg.tags.clone(),
-        max_concurrency: cfg.max_concurrency.max(1),
-        active_jobs: active_jobs.load(Ordering::SeqCst),
+        max_concurrency: effective_max,
+        active_jobs: active,
         idle_eligible,
         status,
     };
@@ -436,4 +486,67 @@ pub async fn run(cfg: AgentConfig) -> Result<(), Box<dyn std::error::Error + Sen
 
     tracing::info!(node_id = %node_id, "tether agent stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cfg() -> AgentConfig {
+        AgentConfig {
+            server_url: "http://127.0.0.1:7420".into(),
+            token: None,
+            node_id: None,
+            tags: vec![],
+            max_concurrency: 0,
+            mem_per_job_mb: 512,
+            max_load_per_core: 0.85,
+            require_ac: false,
+            min_idle_secs: 0,
+            work_dir: PathBuf::from("/tmp"),
+            poll_interval_secs: 5,
+        }
+    }
+
+    fn base_metrics(os: &str) -> probe::HostMetrics {
+        probe::HostMetrics {
+            os: os.into(),
+            arch: "aarch64".into(),
+            cpu_cores: 8,
+            cpu_load_1m: 0.5,
+            mem_total_mb: 16384,
+            mem_free_mb: 8192,
+            on_ac_power: true,
+            user_idle_secs: 600,
+            installed_runners: vec!["shell".into()],
+        }
+    }
+
+    #[test]
+    fn auto_scales_to_full_idle_capacity() {
+        let cfg = base_cfg();
+        let m = base_metrics("macos");
+        let (max_c, eligible) = compute_dynamic_capacity(&m, 0, &cfg, false);
+        assert!(eligible);
+        assert_eq!(max_c, 6); // floor(8 * 0.85 - 0.5) = 6, mem allows 16 -> min(6, 16) = 6
+    }
+
+    #[test]
+    fn throttles_gently_while_macos_user_is_active() {
+        let cfg = base_cfg();
+        let mut m = base_metrics("macos");
+        m.user_idle_secs = 10;
+        let (max_c, eligible) = compute_dynamic_capacity(&m, 0, &cfg, false);
+        assert!(eligible);
+        assert_eq!(max_c, 2); // cores/4 = 2 while actively typing
+    }
+
+    #[test]
+    fn backs_off_when_cpu_or_ram_saturated() {
+        let cfg = base_cfg();
+        let mut m = base_metrics("linux");
+        m.cpu_load_1m = 7.5; // > 8 * 0.85 = 6.8
+        let (_max_c, eligible) = compute_dynamic_capacity(&m, 1, &cfg, false);
+        assert!(!eligible);
+    }
 }

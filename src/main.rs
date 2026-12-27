@@ -67,12 +67,16 @@ enum Commands {
         #[arg(long = "tag")]
         tags: Vec<String>,
 
-        /// Maximum concurrent jobs on this node
-        #[arg(long, default_value_t = 1)]
+        /// Maximum concurrent jobs (0 = auto-scale dynamically to free CPU and RAM)
+        #[arg(long, default_value_t = 0)]
         max_concurrency: i32,
 
-        /// Maximum 1-minute CPU load per core to be considered idle-eligible
-        #[arg(long, default_value_t = 0.65)]
+        /// Estimated free RAM (MB) reserved per concurrent job in auto-scale mode
+        #[arg(long, default_value_t = 512)]
+        mem_per_job_mb: i64,
+
+        /// Target max 1-minute CPU load per core before backing off
+        #[arg(long, default_value_t = 0.85)]
         max_load_per_core: f64,
 
         /// Only accept idle jobs when connected to AC power
@@ -270,6 +274,7 @@ async fn main() {
             node_id,
             tags,
             max_concurrency,
+            mem_per_job_mb,
             max_load_per_core,
             require_ac,
             min_idle_secs,
@@ -282,6 +287,7 @@ async fn main() {
                 node_id,
                 tags,
                 max_concurrency,
+                mem_per_job_mb,
                 max_load_per_core,
                 require_ac,
                 min_idle_secs,
