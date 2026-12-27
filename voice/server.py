@@ -756,12 +756,51 @@ async def _dispatch_job(
     job_id = str(job.get("id")) if isinstance(job, dict) and job.get("id") else None
     job_name = str(job.get("name") or name) if isinstance(job, dict) else name
     return IntentResult(
-        reply=f"Got it, dispatched to {runner}. I will let you know when it finishes.",
+        reply=f"On it. Handing that to {runner} now.",
         action="dispatch",
         job_id=job_id,
         job_name=job_name,
         runner=runner,
     )
+
+
+_ACK_CACHE: dict[tuple[str, str, str], bytes] = {}
+
+
+def _pick_ack_phrase(user_text: str) -> str:
+    lower = user_text.lower()
+    if _STATUS_RE.search(lower) or _JOBS_RE.search(lower):
+        return "Checking now."
+    if _CANCEL_RE.search(lower):
+        return "Stopping that now."
+    if _match_remember(user_text) is not None or _match_recall(user_text) is not None:
+        return "One second."
+    return "On it."
+
+
+async def _warm_ack_cache(voice: str, response_format: str) -> None:
+    """Pre-synthesize crisp Jarvis acknowledgement clips so they play with <10ms latency."""
+    phrases = ("On it.", "Checking now.", "One second.")
+    backends = await pick_gpu_backends()
+    if not backends:
+        return
+    async with httpx.AsyncClient(timeout=GPU_TIMEOUT) as gpu_client:
+        for phrase in phrases:
+            key = (voice, response_format, phrase)
+            if key in _ACK_CACHE:
+                continue
+            try:
+                audio_bytes, _, _ = await synthesize_speech(
+                    text=phrase,
+                    voice=voice,
+                    speed=1.12,
+                    response_format=response_format,
+                    backends=backends,
+                    client=gpu_client,
+                )
+                _ACK_CACHE[key] = audio_bytes
+            except Exception:
+                return
 
 
 app = FastAPI(title="Tether Jarvis Voice Gateway", version="0.1.0")
@@ -957,8 +996,28 @@ async def voice_session(ws: WebSocket) -> None:
 
     async def handle_text_turn(user_text: str) -> None:
         try:
+            voice_name = str(config["voice"])
+            resp_fmt = str(config["response_format"])
+
+            # Stage 1: Instant initial acknowledgement -> Thinking state (skip for instant smalltalk)
+            should_warm_ack = False
+            if _match_smalltalk(user_text.strip()) is None:
+                ack_phrase = _pick_ack_phrase(user_text)
+                cached = _ACK_CACHE.get((voice_name, resp_fmt, ack_phrase))
+                await safe_send_json({"type": "ack", "text": ack_phrase})
+                if cached:
+                    await safe_send_bytes(cached)
+                else:
+                    should_warm_ack = True
+                await safe_send_json({"type": "phase", "phase": "thinking"})
+
+            # Stage 2: Route intent & execute
             result = await route_intent(user_text)
+
+            # Stage 3: Stream final spoken output
             await speak_reply(result.reply)
+            if should_warm_ack:
+                asyncio.create_task(_warm_ack_cache(voice_name, resp_fmt))
             if result.action == "dispatch" and result.job_id:
                 task = asyncio.create_task(
                     watch_job(

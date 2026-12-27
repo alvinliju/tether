@@ -286,7 +286,7 @@ class IntentRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res.job_id, "job-123", msg=utterance)
             self.assertEqual(submitted[0]["runner"], expected_runner, msg=utterance)
             self.assertEqual(submitted[0]["prompt"], expected_prompt, msg=utterance)
-            self.assertIn(f"dispatched to {expected_runner}", res.reply)
+            self.assertIn(expected_runner, res.reply)
 
 
 class GatewayEndpointTests(unittest.TestCase):
@@ -326,6 +326,11 @@ class GatewayEndpointTests(unittest.TestCase):
                 ws.send_json({"type": "text", "text": "status"})
                 msg1 = ws.receive_json()
                 self.assertEqual(msg1["type"], "transcript")
+                ack_msg = ws.receive_json()
+                self.assertEqual(ack_msg["type"], "ack")
+                phase_msg = ws.receive_json()
+                self.assertEqual(phase_msg["type"], "phase")
+                self.assertEqual(phase_msg["phase"], "thinking")
                 msg2 = ws.receive_json()
                 self.assertEqual(msg2["type"], "reply_text")
                 self.assertTrue(msg2["fallback_browser_tts"])
@@ -367,6 +372,8 @@ class GatewayEndpointTests(unittest.TestCase):
 
                 ws.send_json({"type": "text", "text": "status"})
                 self.assertEqual(ws.receive_json()["type"], "transcript")
+                self.assertEqual(ws.receive_json()["type"], "ack")
+                self.assertEqual(ws.receive_json()["type"], "phase")
                 reply_msg = ws.receive_json()
                 self.assertEqual(reply_msg["type"], "reply_text")
                 self.assertFalse(reply_msg["fallback_browser_tts"])

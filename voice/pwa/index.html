@@ -569,6 +569,12 @@
           if (msg.type === "transcript") {
             transcriptEl.textContent = msg.text ? `“${msg.text}”` : "";
             if (msg.backend) setGpuStatus(msg.backend, true);
+          } else if (msg.type === "ack") {
+            replyEl.textContent = msg.text || "";
+          } else if (msg.type === "phase") {
+            if (msg.phase === "thinking" && state !== "listening") {
+              setState("thinking");
+            }
           } else if (msg.type === "reply_text") {
             replyEl.textContent = msg.text || "";
             if (msg.backend) setGpuStatus(msg.backend, true);
