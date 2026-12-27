@@ -11,6 +11,7 @@ let
     cfg.package
     "${cfg.t3code.workDir}/.local"
     "${cfg.t3code.workDir}/.nix-profile"
+    "${cfg.t3code.workDir}/.grok"
     pkgs.bashInteractive pkgs.git pkgs.nodejs_22 pkgs.openssh pkgs.ripgrep
     pkgs.tailscale pkgs.which pkgs.curl pkgs.gnutar pkgs.gzip pkgs.nix
   ];
@@ -125,7 +126,7 @@ in
 
       command = lib.mkOption {
         type = lib.types.str;
-        default = "t3 serve --host 127.0.0.1 --port ${toString cfg.t3code.port}";
+        default = "t3 --no-browser --host 127.0.0.1 --port ${toString cfg.t3code.port}";
         description = "Command used to launch T3 Code.";
       };
 
@@ -238,6 +239,7 @@ in
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
       path = [ cfg.t3code.package ] ++ codingPath;
+      # The serve subcommand disables project bootstrap even when the flag is set.
       environment = codingEnv // {
         T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD = lib.boolToString (cfg.t3code.projectDir != null);
       };
@@ -252,7 +254,7 @@ in
     systemd.services.tether-agent = lib.mkIf (cfg.t3code.enable && cfg.t3code.worker.enable) {
       description = "Tether coding worker";
       after = [ "network-online.target" "tether-server.service" "tailscaled.service" ];
-      wants = [ "tether-server.service" ];
+      wants = [ "network-online.target" "tether-server.service" ];
       wantedBy = [ "multi-user.target" ];
       path = codingPath;
       environment = codingEnv;

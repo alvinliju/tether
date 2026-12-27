@@ -79,7 +79,7 @@ By default, `tether agent` runs with `--max-concurrency 0`, which enables zero-t
 ```bash
 # Zero-tuning auto-scaling agent (default --max-concurrency 0)
 tether agent \
-  --server https://<your-host>.<tailnet>.ts.net:8444 \
+  --server "https://<your-host>.<tailnet>.ts.net:8444" \
   --token "$TETHER_TOKEN" \
   --tag linux
 ```
@@ -109,8 +109,9 @@ tether secrets rm OPENAI_API_KEY
 ## T3 Code and Tether on NixOS
 
 T3 Code runs the coding workspace. Open a terminal in T3 and use `tether nodes`,
-`tether jobs`, and `tether submit` to schedule work. A normal T3 conversation runs
-on its own server. Submit a job explicitly to run it through Tether.
+`tether jobs`, and `tether submit` to schedule work. The T3 scripts menu offers worker and job lists plus a Codex task prompt.
+The task runs in a separate checkout of the current commit on the T3 worker. Use the
+CLI to select another worker. Ordinary T3 conversations stay on the T3 server.
 
 With Tailscale Serve enabled, use these private URLs:
 
@@ -171,7 +172,7 @@ Deploy the control plane, T3 Code, and Tailscale Serve by importing `nixosModule
 As the T3 user, create a short-lived pairing link for a new browser or device:
 
 ```bash
-t3 auth pairing create --ttl 15m --base-url https://<your-host>.<tailnet>.ts.net:8445
+t3 auth pairing create --ttl 15m --base-url "https://<your-host>.<tailnet>.ts.net:8445"
 ```
 
 In the T3 terminal, use `tether submit --runner codex --tag t3 --prompt "Review the scheduler" --repo /home/eile/tether --follow` for a job on the colocated worker. For other workers, use a Git URL they can access.

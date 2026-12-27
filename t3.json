@@ -1,0 +1,20 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "scripts": [
+    {
+      "name": "Tether workers",
+      "command": "tether nodes",
+      "icon": "configure"
+    },
+    {
+      "name": "Recent jobs",
+      "command": "tether jobs",
+      "icon": "debug"
+    },
+    {
+      "name": "Queue Codex on this T3 host",
+      "command": "bash -c 'read -r -p \"Task for Codex (committed files only): \" task && [[ -n \"$task\" ]] && tether submit --runner codex --tag t3 --repo \"$PWD\" --branch \"$(git rev-parse HEAD)\" --prompt=\"$task\" --follow'",
+      "icon": "play"
+    }
+  ]
+}
