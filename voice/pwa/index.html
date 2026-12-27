@@ -561,17 +561,17 @@
       let playAnalyser = null;
       let playFloatBuf = null;
 
-      // VAD tuning constants
-      const MIN_SPEECH_RMS = 0.018;
-      const SPEECH_FLOOR_MULT = 2.6;
-      const CONFIRM_VOICED_MS = 120;
-      const MIN_SEND_VOICED_MS = 220;
-      const FALSE_TRIGGER_SILENCE_MS = 320;
-      const ENDPOINT_SILENCE_MS = 700;
+      // VAD tuning constants (tuned for human-speed turn-taking & instant barge-in)
+      const MIN_SPEECH_RMS = 0.016;
+      const SPEECH_FLOOR_MULT = 2.4;
+      const CONFIRM_VOICED_MS = 100;
+      const MIN_SEND_VOICED_MS = 180;
+      const FALSE_TRIGGER_SILENCE_MS = 280;
+      const ENDPOINT_SILENCE_MS = 480;
       const MAX_UTTERANCE_MS = 25000;
-      const MIN_BARGE_RMS = 0.045;
-      const BARGE_FLOOR_MULT = 4.2;
-      const BARGE_CONFIRM_MS = 180;
+      const MIN_BARGE_RMS = 0.025;
+      const BARGE_FLOOR_MULT = 2.6;
+      const BARGE_CONFIRM_MS = 100;
 
       // Live VAD runtime state
       let rafId = 0;
@@ -1113,9 +1113,10 @@
           noiseFloor = Math.min(0.04, Math.max(0.002, noiseFloor * 0.985 + micRms * 0.015));
         }
 
-        // 4. Hands-free barge-in while Jarvis is speaking
-        if (state === "speaking") {
-          if (micRms >= bargeThresh) {
+        // 4. Hands-free barge-in while Jarvis is speaking OR thinking
+        if (state === "speaking" || state === "thinking") {
+          const activeBargeThresh = state === "thinking" ? speechThresh : bargeThresh;
+          if (micRms >= activeBargeThresh) {
             bargeVoiceMs += dt;
             if (bargeVoiceMs >= BARGE_CONFIRM_MS) {
               bargeVoiceMs = 0;

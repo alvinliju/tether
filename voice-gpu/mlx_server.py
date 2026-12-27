@@ -16,6 +16,7 @@ import io
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 import wave
@@ -37,6 +38,8 @@ CLI_ORDER = ("codex", "claude", "grok", "agy")
 BRAIN_TIMEOUT_S = float(os.getenv("JARVIS_BRAIN_TIMEOUT", "20.0"))
 
 _tts_model: Any = None
+_tts_lock = threading.Lock()
+_CODEX_WORKDIR = Path(tempfile.gettempdir()) / "jarvis-brain"
 
 
 def get_tts_model():
@@ -124,18 +127,23 @@ async def _run_cli_completion(
     tmp_out: Path | None = None
     try:
         if cli_name == "codex":
+            _CODEX_WORKDIR.mkdir(parents=True, exist_ok=True)
             fd, tmp_name = tempfile.mkstemp(prefix="mlx-codex-", suffix=".txt")
             os.close(fd)
             tmp_out = Path(tmp_name)
             cmd = [
                 "codex",
                 "exec",
+                "-C",
+                str(_CODEX_WORKDIR),
                 "--skip-git-repo-check",
                 "--color",
                 "never",
                 "--ephemeral",
                 "-s",
                 os.getenv("JARVIS_CODEX_SANDBOX", "read-only").strip() or "read-only",
+                "-c",
+                'model_reasoning_effort="low"',
                 "-o",
                 str(tmp_out),
             ]
@@ -164,11 +172,10 @@ async def _run_cli_completion(
         elif cli_name == "agy":
             cmd = [
                 "agy",
-                "-p",
                 "--output-format",
                 "text",
                 "--disable-slash-commands",
-                _format_prompt(convo, system_prompt or None),
+                f"-p={_format_prompt(convo, system_prompt or None)}",
             ]
             stdin_text = ""
         else:
@@ -326,15 +333,16 @@ def speech(req: SpeechRequest):
     if not text:
         raise HTTPException(status_code=400, detail="input text is required")
 
-    tts = get_tts_model()
-    chunks = []
-    sample_rate = 24000
-    for result in tts.generate(text=text, voice=req.voice, speed=req.speed, lang_code="a"):
-        audio = np.asarray(result.audio, dtype=np.float32)
-        if audio.size:
-            chunks.append(audio)
-        if getattr(result, "sample_rate", None):
-            sample_rate = int(result.sample_rate)
+    with _tts_lock:
+        tts = get_tts_model()
+        chunks = []
+        sample_rate = 24000
+        for result in tts.generate(text=text, voice=req.voice, speed=req.speed, lang_code="a"):
+            audio = np.asarray(result.audio, dtype=np.float32)
+            if audio.size:
+                chunks.append(audio)
+            if getattr(result, "sample_rate", None):
+                sample_rate = int(result.sample_rate)
 
     if not chunks:
         raise HTTPException(status_code=500, detail="TTS produced no audio")
