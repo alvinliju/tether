@@ -7,6 +7,13 @@ let
     if self != null && builtins.hasAttr pkgs.system self.packages
     then self.packages.${pkgs.system}.tether
     else pkgs.tether;
+  voicePython = pkgs.python3.withPackages (ps: [
+    ps.fastapi
+    ps.uvicorn
+    ps.httpx
+    ps.python-multipart
+    ps.websockets
+  ]);
 in
 {
   options.services.tether = {
@@ -41,6 +48,67 @@ in
       default = null;
       description = "Optional systemd EnvironmentFile containing TETHER_TOKEN=<secret>.";
     };
+
+    voice = {
+      enable = lib.mkEnableOption "Tether Jarvis Voice Gateway";
+
+      port = lib.mkOption {
+        type = lib.types.int;
+        default = 7421;
+        description = "Loopback TCP port for the Tether Jarvis Voice Gateway.";
+      };
+
+      defaultVoice = lib.mkOption {
+        type = lib.types.str;
+        default = "am_adam";
+        description = "Default Kokoro-82M TTS voice (e.g. am_adam, af_heart).";
+      };
+
+      fallbackGpuUrls = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Ordered list of GPU voice worker base URLs for STT/TTS failover.";
+      };
+
+      srcDir = lib.mkOption {
+        type = lib.types.path;
+        default = if self != null then "${self}/voice" else "/opt/tether-src/voice";
+        description = "Directory containing the Tether Jarvis Voice Gateway Python source.";
+      };
+    };
+
+    t3code = {
+      enable = lib.mkEnableOption "T3 Code server";
+
+      port = lib.mkOption {
+        type = lib.types.int;
+        default = 3773;
+        description = "Loopback TCP port for T3 Code.";
+      };
+
+      user = lib.mkOption {
+        type = lib.types.str;
+        default = "eile";
+        description = "System user to run T3 Code as.";
+      };
+
+      workDir = lib.mkOption {
+        type = lib.types.str;
+        default = "/home/eile";
+        description = "Working directory (and HOME) for the T3 Code service.";
+      };
+
+      command = lib.mkOption {
+        type = lib.types.str;
+        default = "npx --yes t3@latest serve --host 127.0.0.1 --port ${toString cfg.t3code.port}";
+        defaultText = lib.literalExpression ''"npx --yes t3@latest serve --host 127.0.0.1 --port ''${toString config.services.tether.t3code.port}"'';
+        description = "Command used to launch T3 Code (override to run a local fork or custom binary).";
+      };
+    };
+
+    tailscaleServe = {
+      enable = lib.mkEnableOption "Tailscale Serve HTTPS reverse proxy for Tether, Jarvis Voice, and T3 Code";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -67,8 +135,11 @@ in
       '';
     };
 
-    # Allow port 7420 ONLY over Tailscale (never exposed to the public internet).
-    networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 7420 ];
+    # Allow service ports ONLY over Tailscale (never exposed to the public internet).
+    networking.firewall.interfaces.tailscale0.allowedTCPPorts =
+      [ 7420 ]
+      ++ lib.optional cfg.voice.enable cfg.voice.port
+      ++ lib.optional cfg.t3code.enable cfg.t3code.port;
 
     systemd.services.tether-server = {
       description = "Tether Control-Plane Server";
@@ -99,6 +170,92 @@ in
         ProtectSystem = "strict";
         ProtectHome = true;
       };
+    };
+
+    systemd.services.tether-voice = lib.mkIf cfg.voice.enable {
+      description = "Tether Jarvis Voice Gateway";
+      after = [ "network-online.target" "tether-server.service" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+
+      environment = {
+        TETHER_SERVER = "http://127.0.0.1:7420";
+        DEFAULT_VOICE = cfg.voice.defaultVoice;
+        VOICE_GPU_URLS = lib.concatStringsSep "," cfg.voice.fallbackGpuUrls;
+      };
+
+      serviceConfig = {
+        User = "tether";
+        Group = "tether";
+        WorkingDirectory = cfg.voice.srcDir;
+        ExecStart = "${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}";
+        Restart = "on-failure";
+        RestartSec = 5;
+        EnvironmentFile = lib.mkIf (cfg.tokenFile != null) cfg.tokenFile;
+
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+      };
+    };
+
+    systemd.services.tether-t3code = lib.mkIf cfg.t3code.enable {
+      description = "T3 Code Server";
+      after = [ "network-online.target" "tailscaled.service" ];
+      wants = [ "network-online.target" ];
+      wantedBy = [ "multi-user.target" ];
+
+      path = [
+        pkgs.nodejs_22
+        pkgs.git
+        pkgs.tailscale
+        pkgs.bash
+        pkgs.coreutils
+      ];
+
+      environment = {
+        HOME = cfg.t3code.workDir;
+        T3_CMD = cfg.t3code.command;
+      };
+
+      script = "exec ${cfg.t3code.command}";
+
+      serviceConfig = {
+        User = cfg.t3code.user;
+        WorkingDirectory = cfg.t3code.workDir;
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    systemd.services.tether-tailscale-serve = lib.mkIf cfg.tailscaleServe.enable {
+      description = "Configure Tailscale Serve HTTPS routes for Tether stack";
+      after =
+        [ "network-online.target" "tailscaled.service" "tether-server.service" ]
+        ++ lib.optional cfg.voice.enable "tether-voice.service"
+        ++ lib.optional cfg.t3code.enable "tether-t3code.service";
+      wants = [ "network-online.target" "tailscaled.service" ];
+      wantedBy = [ "multi-user.target" ];
+
+      path = [ pkgs.tailscale ];
+
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+
+      script = lib.concatStringsSep "\n" (
+        [
+          "tailscale serve --bg --set-path=/v1 http://127.0.0.1:7420"
+        ]
+        ++ lib.optionals cfg.voice.enable [
+          "tailscale serve --bg --set-path=/jarvis http://127.0.0.1:${toString cfg.voice.port}"
+          "tailscale serve --bg --set-path=/voice http://127.0.0.1:${toString cfg.voice.port}"
+        ]
+        ++ lib.optional cfg.t3code.enable
+          "tailscale serve --bg --set-path=/ http://127.0.0.1:${toString cfg.t3code.port}"
+      );
     };
   };
 }

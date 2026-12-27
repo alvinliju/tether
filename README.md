@@ -72,13 +72,63 @@ tether logs <job-id> --follow
 tether cancel <job-id>
 ```
 
+## Auto-scaling Agents
+
+By default, `tether agent` runs with `--max-concurrency 0`, which enables zero-tuning dynamic capacity scaling. On every heartbeat, the agent inspects free RAM (`--mem-per-job-mb`, default `512` MB per slot) and available CPU headroom under `--max-load-per-core` (default `0.85`), computing how many concurrent jobs the machine can safely absorb right now without manual per-host slot tuning.
+
+```bash
+# Zero-tuning auto-scaling agent (default --max-concurrency 0)
+tether agent \
+  --server https://<your-host>.<tailnet>.ts.net \
+  --token "$TETHER_TOKEN" \
+  --tag linux
+```
+
+Pass an explicit `--max-concurrency <N>` only when you want a hard static ceiling.
+
+## Encrypted Secrets
+
+Tether supports end-to-end encrypted secrets so API keys and CLI auth files can be stored on the control plane without exposing plaintext to the server or database. Secrets are encrypted client-side with a local master key (`~/.tether/secret.key`) and decrypted only on workers that share the key.
+
+```bash
+# Generate a master key at ~/.tether/secret.key (copy securely to trusted workers)
+tether secrets init
+
+# Store an encrypted environment variable
+tether secrets set OPENAI_API_KEY "sk-..."
+
+# Encrypt and sync a local auth/config file to workers (defaults to matching ~/... path)
+tether secrets push-file codex-auth ~/.codex/auth.json
+tether secrets push-file custom-cfg ./local.toml --target ~/.config/tool/config.toml
+
+# Inspect metadata (never prints plaintext) or remove a secret
+tether secrets list
+tether secrets rm OPENAI_API_KEY
+```
+
+## T3 Code, Tailscale Serve HTTPS, and Jarvis Voice Mode
+
+Tether can run alongside **T3 Code** and the **Jarvis Voice Gateway** behind a single Tailnet HTTPS endpoint on port `443` via `tailscale serve`:
+
+- `/v1` proxies to the Tether control-plane API (`127.0.0.1:7420`).
+- `/jarvis` and `/voice` proxy to the Jarvis Voice Gateway (`voice/`, `127.0.0.1:7421`).
+- `/` proxies to T3 Code (`127.0.0.1:3773`).
+
+The voice stack splits cleanly into two parts:
+
+- **`voice/` (CPU gateway on `core-hel1`)**: Lightweight FastAPI service that handles browser/client audio sessions, dispatches coding tasks to Tether, and routes speech inference to GPU workers.
+- **`voice-gpu/` (GPU inference workers)**: Runs **Parakeet-TDT** for speech-to-text and **Kokoro-82M** for text-to-speech (default voice `am_adam`, with `af_heart` and other Kokoro voices supported). Configure `VOICE_GPU_URLS` (or `services.tether.voice.fallbackGpuUrls` in NixOS) with an ordered list of Tailscale GPU hosts for automatic multi-GPU failover.
+
 ## Connecting to Tailscale
 
 1. **Peer discovery**: When `tailscale` is installed on the control-plane host, `GET /v1/tailscale/peers` and `tether nodes` list online devices in your tailnet that have not yet registered a Tether agent, making it easy to see unused compute.
-2. **Private HTTPS with `tailscale serve`**: Bind `tether server` to loopback (`127.0.0.1:7420`) and expose it only to your tailnet:
+2. **Private HTTPS with `tailscale serve`**: Bind `tether server` to loopback (`127.0.0.1:7420`) and expose routes only to your tailnet (automated when `services.tether.tailscaleServe.enable = true`):
 
 ```bash
-tailscale serve --bg http://127.0.0.1:7420
+tailscale serve --bg --set-path=/v1 http://127.0.0.1:7420
+tailscale serve --bg --set-path=/jarvis http://127.0.0.1:7421
+tailscale serve --bg --set-path=/voice http://127.0.0.1:7421
+tailscale serve --bg --set-path=/ http://127.0.0.1:3773
 ```
 
 Agents and CLI clients can then point `TETHER_SERVER` at `https://<your-host>.<tailnet>.ts.net`.
@@ -91,14 +141,14 @@ Enter the development shell with Rust, Cargo, PostgreSQL 16, Tailscale, and `pkg
 nix develop
 ```
 
-Deploy the control plane declaratively on NixOS by importing `nixosModules.tether`:
+Deploy the control plane, Jarvis Voice Gateway, T3 Code, and Tailscale Serve HTTPS declaratively on NixOS by importing `nixosModules.tether`:
 
 ```nix
 {
   inputs.tether.url = "path:/path/to/tether";
 
   outputs = { nixpkgs, tether, ... }: {
-    nixosConfigurations.control = nixpkgs.lib.nixosSystem {
+    nixosConfigurations.core-hel1 = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         tether.nixosModules.tether
@@ -107,6 +157,25 @@ Deploy the control plane declaratively on NixOS by importing `nixosModules.tethe
             enable = true;
             bind = "127.0.0.1:7420";
             tokenFile = "/run/secrets/tether.env";
+
+            voice = {
+              enable = true;
+              port = 7421;
+              defaultVoice = "am_adam";
+              fallbackGpuUrls = [
+                "http://gpu-box-1:7422"
+                "http://gpu-box-2:7422"
+              ];
+            };
+
+            t3code = {
+              enable = true;
+              port = 3773;
+              user = "eile";
+              workDir = "/home/eile";
+            };
+
+            tailscaleServe.enable = true;
           };
         }
       ];
