@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -435,6 +436,7 @@ pub async fn execute_job(
     job: &Job,
     work_dir: &Path,
     log_tx: UnboundedSender<(String, String)>,
+    extra_envs: &HashMap<String, String>,
 ) -> RunResult {
     if let Err(e) = tokio::fs::create_dir_all(work_dir).await {
         let msg = format!("failed to create work_dir {}: {e}", work_dir.display());
@@ -506,6 +508,7 @@ pub async fn execute_job(
     let spawn_res = Command::new(&program)
         .args(&args)
         .current_dir(&job_dir)
+        .envs(extra_envs)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures::Stream;
@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::db::Db;
 use crate::scheduler;
 use crate::types::{
-    AppendLogRequest, CompleteJobRequest, HeartbeatRequest, HeartbeatResponse, Job, LogEntry,
-    NodeInfo, RunnerKind, SubmitJobRequest, TailscalePeer,
+    AppendLogRequest, CompleteJobRequest, EncryptedSecret, HeartbeatRequest, HeartbeatResponse,
+    Job, LogEntry, NodeInfo, RunnerKind, SubmitJobRequest, TailscalePeer, UpsertSecretRequest,
 };
 use crate::ui::DASHBOARD_HTML;
 
@@ -103,6 +103,8 @@ pub async fn run(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error + Se
         .route("/jobs/{id}/logs", get(get_logs).post(append_logs))
         .route("/jobs/{id}/logs/stream", get(stream_logs))
         .route("/jobs/{id}/complete", post(complete_job))
+        .route("/secrets", get(list_secrets))
+        .route("/secrets/{name}", put(upsert_secret).delete(delete_secret))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let app = Router::new()
@@ -449,6 +451,89 @@ async fn complete_job(
     match state.db.complete_job(id, &req).await.map_err(internal_err)? {
         Some(job) => Ok(Json(job)),
         None => Err((StatusCode::NOT_FOUND, Json(json!({ "error": "job not found" })))),
+    }
+}
+
+async fn list_secrets(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EncryptedSecret>>, (StatusCode, Json<serde_json::Value>)> {
+    let secrets = state.db.list_secrets().await.map_err(internal_err)?;
+    Ok(Json(secrets))
+}
+
+async fn upsert_secret(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<UpsertSecretRequest>,
+) -> Result<Json<EncryptedSecret>, (StatusCode, Json<serde_json::Value>)> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "secret name must not be empty" })),
+        ));
+    }
+
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if kind != "env" && kind != "file" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid secret kind; expected 'env' or 'file'" })),
+        ));
+    }
+
+    if req.ciphertext.trim().is_empty() || req.nonce.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "ciphertext and nonce must not be empty" })),
+        ));
+    }
+
+    let target_path = req
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+
+    if kind == "file" && target_path.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "target_path is required for file secrets" })),
+        ));
+    }
+
+    let normalized = UpsertSecretRequest {
+        kind,
+        target_path,
+        ciphertext: req.ciphertext.trim().to_string(),
+        nonce: req.nonce.trim().to_string(),
+    };
+
+    let saved = state
+        .db
+        .upsert_secret(name, &normalized)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(saved))
+}
+
+async fn delete_secret(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let deleted = state
+        .db
+        .delete_secret(name.trim())
+        .await
+        .map_err(internal_err)?;
+    if deleted {
+        Ok(Json(json!({ "ok": true, "deleted": name.trim() })))
+    } else {
+        Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "secret not found" })),
+        ))
     }
 }
 

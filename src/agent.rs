@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
@@ -6,11 +7,12 @@ use std::time::Duration;
 use reqwest::{Client, RequestBuilder};
 use tokio::sync::mpsc;
 
+use crate::crypto;
 use crate::probe;
 use crate::runner;
 use crate::types::{
-    AppendLogRequest, CompleteJobRequest, HeartbeatRequest, HeartbeatResponse, Job, JobStatus,
-    NodeStatus,
+    AppendLogRequest, CompleteJobRequest, EncryptedSecret, HeartbeatRequest, HeartbeatResponse,
+    Job, JobStatus, NodeStatus,
 };
 
 #[derive(Debug, Clone)]
@@ -135,6 +137,93 @@ async fn report_job_complete(
     }
 }
 
+fn expand_tilde(path: &str) -> PathBuf {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+async fn prepare_job_secrets(
+    client: &Client,
+    server_url: &str,
+    token: Option<&str>,
+) -> HashMap<String, String> {
+    let mut env_secrets = HashMap::new();
+
+    let Some(master_key) = crypto::load_master_key() else {
+        return env_secrets;
+    };
+
+    let url = format!("{server_url}/v1/secrets");
+    let resp = match with_auth(client.get(&url), token).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::warn!(status = %r.status(), "failed to fetch secrets from server");
+            return env_secrets;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to fetch secrets from server");
+            return env_secrets;
+        }
+    };
+
+    let secrets: Vec<EncryptedSecret> = match resp.json().await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to decode secrets response");
+            return env_secrets;
+        }
+    };
+
+    for secret in secrets {
+        let plaintext = match crypto::decrypt_bytes(&secret.ciphertext, &secret.nonce, &master_key)
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::warn!(secret = %secret.name, error = %e, "failed to decrypt secret; skipping");
+                continue;
+            }
+        };
+
+        match secret.kind.as_str() {
+            "env" => match String::from_utf8(plaintext) {
+                Ok(val) => {
+                    env_secrets.insert(secret.name, val);
+                }
+                Err(e) => {
+                    tracing::warn!(secret = %secret.name, error = %e, "env secret is not valid UTF-8; skipping");
+                }
+            },
+            "file" => {
+                if let Some(ref target) = secret.target_path {
+                    let expanded = expand_tilde(target);
+                    if let Err(e) = crypto::write_secret_file(&expanded, &plaintext) {
+                        tracing::warn!(
+                            secret = %secret.name,
+                            path = %expanded.display(),
+                            error = %e,
+                            "failed to materialize file secret"
+                        );
+                    }
+                }
+            }
+            other => {
+                tracing::warn!(secret = %secret.name, kind = %other, "unknown secret kind; skipping");
+            }
+        }
+    }
+
+    env_secrets
+}
+
 fn spawn_job_worker(
     job: Job,
     node_id: String,
@@ -152,6 +241,8 @@ fn spawn_job_worker(
         let job_id = job.id;
         tracing::info!(job_id = %job_id, job_name = %job.name, runner = %job.runner, "starting assigned job");
 
+        let secret_envs = prepare_job_secrets(&client, &server_url, token.as_deref()).await;
+
         let (log_tx, log_rx) = mpsc::unbounded_channel::<(String, String)>();
         let logs_url = format!("{server_url}/v1/jobs/{job_id}/logs");
         let flusher = tokio::spawn(run_log_flusher(
@@ -161,7 +252,7 @@ fn spawn_job_worker(
             log_rx,
         ));
 
-        let result = runner::execute_job(&job, &work_dir, log_tx).await;
+        let result = runner::execute_job(&job, &work_dir, log_tx, &secret_envs).await;
         let _ = flusher.await;
 
         let status = if result.exit_code == 0 {

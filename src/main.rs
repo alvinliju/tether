@@ -1,5 +1,6 @@
 mod agent;
 mod cli;
+mod crypto;
 mod db;
 mod probe;
 mod runner;
@@ -175,6 +176,49 @@ enum Commands {
         /// Job UUID
         job_id: Uuid,
     },
+
+    /// Manage end-to-end encrypted secrets
+    Secrets {
+        #[command(subcommand)]
+        action: SecretsAction,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SecretsAction {
+    /// Generate a new local master key and save it to ~/.tether/secret.key
+    Init,
+
+    /// Encrypt and store an environment variable secret
+    Set {
+        /// Environment variable name (e.g. OPENAI_API_KEY)
+        name: String,
+
+        /// Secret value
+        value: String,
+    },
+
+    /// Encrypt and store a local auth/config file (e.g. ~/.codex/auth.json)
+    PushFile {
+        /// Secret name
+        name: String,
+
+        /// Local file path to encrypt and upload
+        local_path: PathBuf,
+
+        /// Target path on worker machines (defaults to ~/... if inside $HOME)
+        #[arg(long)]
+        target: Option<String>,
+    },
+
+    /// List stored encrypted secrets (metadata only, never decrypts values)
+    List,
+
+    /// Delete a stored secret
+    Rm {
+        /// Secret name
+        name: String,
+    },
 }
 
 fn resolve_work_dir(input: Option<PathBuf>) -> PathBuf {
@@ -311,6 +355,31 @@ async fn main() {
             let client = cli::Client::new(cli.server, cli.token);
             client.cmd_cancel(job_id).await
         }
+        Commands::Secrets { action } => match action {
+            SecretsAction::Init => cli::Client::cmd_secrets_init(),
+            SecretsAction::Set { name, value } => {
+                let client = cli::Client::new(cli.server, cli.token);
+                client.cmd_secrets_set(&name, &value).await
+            }
+            SecretsAction::PushFile {
+                name,
+                local_path,
+                target,
+            } => {
+                let client = cli::Client::new(cli.server, cli.token);
+                client
+                    .cmd_secrets_push_file(&name, &local_path, target)
+                    .await
+            }
+            SecretsAction::List => {
+                let client = cli::Client::new(cli.server, cli.token);
+                client.cmd_secrets_list().await
+            }
+            SecretsAction::Rm { name } => {
+                let client = cli::Client::new(cli.server, cli.token);
+                client.cmd_secrets_rm(&name).await
+            }
+        },
     };
 
     if let Err(err) = result {

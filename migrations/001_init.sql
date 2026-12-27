@@ -50,3 +50,12 @@ CREATE TABLE IF NOT EXISTS job_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_job_logs_job_seq ON job_logs (job_id, seq ASC);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'env',
+    target_path TEXT,
+    ciphertext TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

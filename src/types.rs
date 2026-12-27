@@ -200,3 +200,21 @@ pub struct TailscalePeer {
     pub os: String,
     pub online: bool,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedSecret {
+    pub name: String,
+    pub kind: String,
+    pub target_path: Option<String>,
+    pub ciphertext: String,
+    pub nonce: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertSecretRequest {
+    pub kind: String,
+    pub target_path: Option<String>,
+    pub ciphertext: String,
+    pub nonce: String,
+}

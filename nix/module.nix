@@ -74,7 +74,7 @@ in
       description = "Tether Control-Plane Server";
       after =
         [ "network-online.target" "tailscaled.service" ]
-        ++ lib.optional cfg.enablePostgres "postgresql.service";
+        ++ lib.optionals cfg.enablePostgres [ "postgresql.service" "postgresql-setup.service" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 

@@ -1,8 +1,13 @@
+use std::path::{Path, PathBuf};
+
 use futures::StreamExt;
 use reqwest::Method;
 use uuid::Uuid;
 
-use crate::types::{Job, LogEntry, NodeInfo, SubmitJobRequest, TailscalePeer};
+use crate::crypto;
+use crate::types::{
+    EncryptedSecret, Job, LogEntry, NodeInfo, SubmitJobRequest, TailscalePeer, UpsertSecretRequest,
+};
 
 pub type CliError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -290,6 +295,185 @@ impl Client {
 
         Ok(())
     }
+
+    pub fn cmd_secrets_init() -> Result<(), CliError> {
+        let key = crypto::generate_master_key();
+        let path = crypto::save_master_key(&key)?;
+
+        println!("Generated Tether master key and saved to {} (mode 0600)", path.display());
+        println!();
+        println!("Master key:");
+        println!("  {key}");
+        println!();
+        println!("To enable E2EE secret decryption on worker nodes, either:");
+        println!("  export TETHER_SECRET_KEY={key}");
+        println!("or save it to ~/.tether/secret.key (chmod 600 ~/.tether/secret.key).");
+        Ok(())
+    }
+
+    pub async fn cmd_secrets_set(&self, name: &str, value: &str) -> Result<(), CliError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("secret name must not be empty".into());
+        }
+
+        let key = crypto::load_master_key().ok_or(
+            "master key not found; run `tether secrets init` or set TETHER_SECRET_KEY",
+        )?;
+        let (ciphertext, nonce) = crypto::encrypt_bytes(value.as_bytes(), &key)?;
+
+        let payload = UpsertSecretRequest {
+            kind: "env".to_string(),
+            target_path: None,
+            ciphertext,
+            nonce,
+        };
+
+        let path = format!("/v1/secrets/{name}");
+        let resp = Self::check_response(
+            self.request(Method::PUT, &path)
+                .json(&payload)
+                .send()
+                .await?,
+        )
+        .await?;
+        let saved: EncryptedSecret = resp.json().await?;
+        println!("Stored encrypted env secret '{}'", saved.name);
+        Ok(())
+    }
+
+    pub async fn cmd_secrets_push_file(
+        &self,
+        name: &str,
+        local_path: &Path,
+        target: Option<String>,
+    ) -> Result<(), CliError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("secret name must not be empty".into());
+        }
+
+        let key = crypto::load_master_key().ok_or(
+            "master key not found; run `tether secrets init` or set TETHER_SECRET_KEY",
+        )?;
+
+        let resolved_local = expand_local_tilde(local_path);
+        let bytes = std::fs::read(&resolved_local).map_err(|e| {
+            format!(
+                "failed to read local file '{}': {e}",
+                resolved_local.display()
+            )
+        })?;
+
+        let target_path = match target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(t) => t.to_string(),
+            None => default_target_path(&resolved_local),
+        };
+
+        let (ciphertext, nonce) = crypto::encrypt_bytes(&bytes, &key)?;
+        let payload = UpsertSecretRequest {
+            kind: "file".to_string(),
+            target_path: Some(target_path),
+            ciphertext,
+            nonce,
+        };
+
+        let path = format!("/v1/secrets/{name}");
+        let resp = Self::check_response(
+            self.request(Method::PUT, &path)
+                .json(&payload)
+                .send()
+                .await?,
+        )
+        .await?;
+        let saved: EncryptedSecret = resp.json().await?;
+        println!(
+            "Stored encrypted file secret '{}' (target: {})",
+            saved.name,
+            saved.target_path.as_deref().unwrap_or("-")
+        );
+        Ok(())
+    }
+
+    pub async fn cmd_secrets_list(&self) -> Result<(), CliError> {
+        let resp =
+            Self::check_response(self.request(Method::GET, "/v1/secrets").send().await?).await?;
+        let secrets: Vec<EncryptedSecret> = resp.json().await?;
+
+        if secrets.is_empty() {
+            println!("No secrets stored.");
+            return Ok(());
+        }
+
+        let headers = ["NAME", "KIND", "TARGET", "UPDATED"];
+        let rows: Vec<Vec<String>> = secrets
+            .iter()
+            .map(|s| {
+                vec![
+                    s.name.clone(),
+                    s.kind.clone(),
+                    s.target_path.clone().unwrap_or_else(|| "-".to_string()),
+                    s.updated_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                ]
+            })
+            .collect();
+
+        print_table(&headers, &rows);
+        Ok(())
+    }
+
+    pub async fn cmd_secrets_rm(&self, name: &str) -> Result<(), CliError> {
+        let name = name.trim();
+        let path = format!("/v1/secrets/{name}");
+        Self::check_response(self.request(Method::DELETE, &path).send().await?).await?;
+        println!("Deleted secret '{name}'");
+        Ok(())
+    }
+}
+
+fn expand_local_tilde(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(rest) = s.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home).join(rest);
+            }
+        } else if s == "~" {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn default_target_path(local_path: &Path) -> String {
+    let abs = if local_path.is_absolute() {
+        local_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(local_path))
+            .unwrap_or_else(|_| local_path.to_path_buf())
+    };
+
+    if let Some(home_os) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home_os);
+        if let Ok(rel) = abs.strip_prefix(&home) {
+            return format!("~/{}", rel.display());
+        }
+        if let (Ok(canon_abs), Ok(canon_home)) =
+            (std::fs::canonicalize(&abs), std::fs::canonicalize(&home))
+        {
+            if let Ok(rel) = canon_abs.strip_prefix(&canon_home) {
+                return format!("~/{}", rel.display());
+            }
+        }
+    }
+
+    local_path.to_string_lossy().to_string()
 }
 
 fn handle_sse_line(line: &str) {

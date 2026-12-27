@@ -5,8 +5,8 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::types::{
-    CompleteJobRequest, HeartbeatRequest, Job, JobConstraints, LogEntry, NodeInfo, RunnerKind,
-    SubmitJobRequest,
+    CompleteJobRequest, EncryptedSecret, HeartbeatRequest, Job, JobConstraints, LogEntry, NodeInfo,
+    RunnerKind, SubmitJobRequest, UpsertSecretRequest,
 };
 
 #[derive(Clone)]
@@ -368,6 +368,58 @@ impl Db {
 
         rows.iter().map(row_to_log).collect()
     }
+
+    pub async fn upsert_secret(
+        &self,
+        name: &str,
+        req: &UpsertSecretRequest,
+    ) -> Result<EncryptedSecret, sqlx::Error> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO secrets (name, kind, target_path, ciphertext, nonce, updated_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (name) DO UPDATE SET
+                kind = EXCLUDED.kind,
+                target_path = EXCLUDED.target_path,
+                ciphertext = EXCLUDED.ciphertext,
+                nonce = EXCLUDED.nonce,
+                updated_at = NOW()
+            RETURNING name, kind, target_path, ciphertext, nonce, updated_at
+            "#,
+        )
+        .bind(name)
+        .bind(&req.kind)
+        .bind(&req.target_path)
+        .bind(&req.ciphertext)
+        .bind(&req.nonce)
+        .fetch_one(&self.pool)
+        .await?;
+
+        row_to_secret(&row)
+    }
+
+    pub async fn list_secrets(&self) -> Result<Vec<EncryptedSecret>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT name, kind, target_path, ciphertext, nonce, updated_at
+            FROM secrets
+            ORDER BY name ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.iter().map(row_to_secret).collect()
+    }
+
+    pub async fn delete_secret(&self, name: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM secrets WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+
+        Ok(res.rows_affected() > 0)
+    }
 }
 
 fn row_to_node(row: &PgRow) -> Result<NodeInfo, sqlx::Error> {
@@ -425,5 +477,16 @@ fn row_to_log(row: &PgRow) -> Result<LogEntry, sqlx::Error> {
         stream: row.try_get("stream")?,
         line: row.try_get("line")?,
         created_at: row.try_get("created_at")?,
+    })
+}
+
+fn row_to_secret(row: &PgRow) -> Result<EncryptedSecret, sqlx::Error> {
+    Ok(EncryptedSecret {
+        name: row.try_get("name")?,
+        kind: row.try_get("kind")?,
+        target_path: row.try_get("target_path")?,
+        ciphertext: row.try_get("ciphertext")?,
+        nonce: row.try_get("nonce")?,
+        updated_at: row.try_get("updated_at")?,
     })
 }
