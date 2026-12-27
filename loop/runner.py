@@ -697,7 +697,7 @@ def run_local_eval(
 
 
 def write_loop_state(path: str | Path, state: dict[str, Any]) -> None:
-    """Atomically write loop_state.json for Jarvis Voice progress reporting."""
+    """Atomically write loop_state.json for progress reporting."""
     state_path = Path(path)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = state_path.with_suffix(state_path.suffix + ".tmp")
@@ -879,7 +879,7 @@ def run_loop(
             },
         )
 
-        # 6. Write loop_state.json for Jarvis Voice overnight progress reporting
+        # 6. Write loop_state.json for overnight progress reporting
         state.update(
             {
                 "status": "running",
@@ -946,7 +946,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--state",
         default="loop_state.json",
-        help="Path to JSON state file for Jarvis Voice (default: loop_state.json).",
+        help="Path to JSON state file for progress reporting (default: loop_state.json).",
     )
     parser.add_argument(
         "--local",

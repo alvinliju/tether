@@ -6,7 +6,7 @@ Tether is a Nomad-inspired Rust orchestrator for Tailscale device discovery and 
 
 Tether splits cleanly into a single control plane and lightweight worker agents packaged into one Rust binary:
 
-- **Control plane (`tether server`)**: Axum HTTP API backed by PostgreSQL. Stores nodes, jobs, and structured job logs; exposes an embedded status UI; streams live logs over SSE; and queries `tailscale status --json` to surface online tailnet peers that are not yet running an agent.
+- **Control plane (`tether server`)**: Axum HTTP API backed by PostgreSQL. Stores nodes, jobs, and structured job logs; exposes a JSON service index; streams live logs over SSE; and queries `tailscale status --json` to surface online tailnet peers that are not yet running an agent.
 - **Scheduler**: Scores eligible online nodes on each heartbeat using runner availability, OS/arch/tag/memory constraints, AC power state, user idle time, CPU load per core, and active concurrency slots.
 - **Worker agent (`tether agent`)**: Probes local hardware (CPU load, free RAM, AC/battery power, user idle seconds, Tailscale IP, and installed runners), sends periodic heartbeats, claims assigned jobs, prepares optional Git checkouts and `nix develop` environments, runs `agy`, `grok`, `codex`, or `shell`, and streams stdout/stderr back to the server.
 - **CLI (`tether nodes|jobs|submit|logs|cancel`)**: Nomad-style terminal interface for inspecting cluster capacity, submitting jobs, tailing SSE logs, and canceling work.
@@ -79,7 +79,7 @@ By default, `tether agent` runs with `--max-concurrency 0`, which enables zero-t
 ```bash
 # Zero-tuning auto-scaling agent (default --max-concurrency 0)
 tether agent \
-  --server https://<your-host>.<tailnet>.ts.net \
+  --server https://<your-host>.<tailnet>.ts.net:8444 \
   --token "$TETHER_TOKEN" \
   --tag linux
 ```
@@ -106,32 +106,23 @@ tether secrets list
 tether secrets rm OPENAI_API_KEY
 ```
 
-## T3 Code, Tailscale Serve HTTPS, and Jarvis Voice Mode
+## T3 Code and Tether on NixOS
 
-Tether can run alongside **T3 Code** and the **Jarvis Voice Gateway** behind a single Tailnet HTTPS endpoint on port `443` via `tailscale serve`:
+T3 Code runs the coding workspace. Open a terminal in T3 and use `tether nodes`,
+`tether jobs`, and `tether submit` to schedule work. A normal T3 conversation runs
+on its own server. Submit a job explicitly to run it through Tether.
 
-- `/v1` proxies to the Tether control-plane API (`127.0.0.1:7420`).
-- `/jarvis` and `/voice` proxy to the Jarvis Voice Gateway (`voice/`, `127.0.0.1:7421`).
-- `/` proxies to T3 Code (`127.0.0.1:3773`).
+With Tailscale Serve enabled, use these private URLs:
 
-The voice stack splits cleanly into two parts:
+- `https://<your-host>.<tailnet>.ts.net:8445/` opens T3 Code.
+- `https://<your-host>.<tailnet>.ts.net:8444/` is the Tether JSON API. Use this URL for remote workers.
 
-- **`voice/` (CPU gateway on `core-hel1`)**: Lightweight FastAPI service that handles browser/client audio sessions, dispatches coding tasks to Tether, and routes speech inference to GPU workers.
-- **`voice-gpu/` (GPU inference workers)**: Runs **Parakeet-TDT** for speech-to-text and **Kokoro-82M** for text-to-speech (default voice `am_adam`, with `af_heart` and other Kokoro voices supported). Configure `VOICE_GPU_URLS` (or `services.tether.voice.fallbackGpuUrls` in NixOS) with an ordered list of Tailscale GPU hosts for automatic multi-GPU failover.
-
-## Connecting to Tailscale
-
-1. **Peer discovery**: When `tailscale` is installed on the control-plane host, `GET /v1/tailscale/peers` and `tether nodes` list online devices in your tailnet that have not yet registered a Tether agent, making it easy to see unused compute.
-2. **Private HTTPS with `tailscale serve`**: Bind `tether server` to loopback (`127.0.0.1:7420`) and expose routes only to your tailnet (automated when `services.tether.tailscaleServe.enable = true`):
-
-```bash
-tailscale serve --bg --set-path=/v1 http://127.0.0.1:7420
-tailscale serve --bg --set-path=/jarvis http://127.0.0.1:7421
-tailscale serve --bg --set-path=/voice http://127.0.0.1:7421
-tailscale serve --bg --set-path=/ http://127.0.0.1:3773
-```
-
-Agents and CLI clients can then point `TETHER_SERVER` at `https://<your-host>.<tailnet>.ts.net`.
+The module packages the pinned T3 release for Linux with the NixOS loader and its web assets.
+The service account must exist and have its provider CLIs and logins set up. Its
+`~/.local/bin` and Nix profile are on the service PATH. Set `projectDir` to an existing
+checkout. The optional worker runs jobs as that account, so keep the API private and use a
+strong, randomly generated token. Create a root-only environment file outside the Nix store
+containing `TETHER_TOKEN=...` before switching the configuration.
 
 ## Nix Flake and NixOS Module
 
@@ -141,7 +132,7 @@ Enter the development shell with Rust, Cargo, PostgreSQL 16, Tailscale, and `pkg
 nix develop
 ```
 
-Deploy the control plane, Jarvis Voice Gateway, T3 Code, and Tailscale Serve HTTPS declaratively on NixOS by importing `nixosModules.tether`:
+Deploy the control plane, T3 Code, and Tailscale Serve by importing `nixosModules.tether`:
 
 ```nix
 {
@@ -158,21 +149,14 @@ Deploy the control plane, Jarvis Voice Gateway, T3 Code, and Tailscale Serve HTT
             bind = "127.0.0.1:7420";
             tokenFile = "/run/secrets/tether.env";
 
-            voice = {
-              enable = true;
-              port = 7421;
-              defaultVoice = "am_adam";
-              fallbackGpuUrls = [
-                "http://gpu-box-1:7422"
-                "http://gpu-box-2:7422"
-              ];
-            };
-
             t3code = {
               enable = true;
               port = 3773;
               user = "eile";
               workDir = "/home/eile";
+              projectDir = "/home/eile/tether";
+              worker.enable = true;
+              worker.maxConcurrency = 1;
             };
 
             tailscaleServe.enable = true;
@@ -183,3 +167,11 @@ Deploy the control plane, Jarvis Voice Gateway, T3 Code, and Tailscale Serve HTT
   };
 }
 ```
+
+As the T3 user, create a short-lived pairing link for a new browser or device:
+
+```bash
+t3 auth pairing create --ttl 15m --base-url https://<your-host>.<tailnet>.ts.net:8445
+```
+
+In the T3 terminal, use `tether submit --runner codex --tag t3 --prompt "Review the scheduler" --repo /home/eile/tether --follow` for a job on the colocated worker. For other workers, use a Git URL they can access.
