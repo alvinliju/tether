@@ -214,6 +214,9 @@ class CodexAppServerBrain(JamBrain):
                 line = await proc.stderr.readline()
                 if not line:
                     break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    logger.warning("[codex-app-server stderr] %s", text[:300])
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -235,11 +238,20 @@ class CodexAppServerBrain(JamBrain):
             if not os.path.isabs(exe) and shutil.which(exe) is None:
                 raise FileNotFoundError(f"Codex executable not found: {exe}")
 
+            child_env = os.environ.copy()
+            home_dir = child_env.get("HOME", "")
+            if home_dir and os.path.isdir(home_dir) and os.access(home_dir, os.W_OK):
+                tmp_dir = os.path.join(home_dir, "tmp")
+                os.makedirs(tmp_dir, exist_ok=True)
+                child_env["TMPDIR"] = tmp_dir
+                child_env["CODEX_HOME"] = os.path.join(home_dir, ".codex")
+
             proc = await asyncio.create_subprocess_exec(
                 *self.command,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=child_env,
                 limit=10 * 1024 * 1024,
             )
             self._proc = proc
