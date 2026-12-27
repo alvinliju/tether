@@ -373,6 +373,55 @@ _RECALL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"^(?:please\s+)?recall(?:\s+anything\s+about|\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
 ]
 
+_GREETING_RE = re.compile(
+    r"^(?:hey|hi|hello|yo|sup|good\s+(?:morning|afternoon|evening)|jarvis|ultron|tether)"
+    r"(?:\s+(?:jarvis|ultron|tether|there|man|buddy))?[\?\.\!\,]*$",
+    re.I,
+)
+_HOW_ARE_YOU_RE = re.compile(
+    r"^(?:how\s+are\s+you|how(?:'s|\s+is)\s+it\s+going|what(?:'s|\s+is)\s+up|you\s+there|are\s+you\s+up|are\s+you\s+alive)[\?\.\!]*$",
+    re.I,
+)
+_WHO_ARE_YOU_RE = re.compile(
+    r"^(?:who\s+are\s+you|what\s+are\s+you|introduce\s+yourself)[\?\.\!]*$",
+    re.I,
+)
+_THANKS_RE = re.compile(
+    r"^(?:thanks|thank\s+you|cheers|nice|awesome|cool|great|perfect|good\s+job)(?:\s+(?:jarvis|ultron|tether))?[\?\.\!]*$",
+    re.I,
+)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _match_smalltalk(text: str) -> str | None:
+    """Instant, natural Jarvis/Ultron replies for casual speech without spawning a coding job."""
+    if _GREETING_RE.match(text):
+        return "Online and listening. What are we working on?"
+    if _HOW_ARE_YOU_RE.match(text):
+        return "All systems nominal, quiet as ever. Give me a target."
+    if _WHO_ARE_YOU_RE.match(text):
+        return "I am Tether, running across your tailnet. Give me a task, ask for cluster status, or tell me what to remember."
+    if _THANKS_RE.match(text):
+        return "Anytime."
+    return None
+
+
+def _clean_spoken_summary(raw: str) -> str:
+    """Strip CLI noise, exit codes, flags, and file paths so spoken updates sound human."""
+    if not raw:
+        return ""
+    s = _ANSI_RE.sub("", raw).strip()
+    s = re.sub(r"^exited\s+with\s+code\s+-?\d+:?\s*", "", s, flags=re.I)
+    s = re.sub(r"\[tether\][^\n]*", "", s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Keep it brief and avoid reading raw CLI flags or long paths aloud
+    if not s or len(s) < 3:
+        return ""
+    if "--" in s and len(s) > 60:
+        return "Hit a configuration snag in the workspace."
+    first_sentence = split_sentences(s)[0] if split_sentences(s) else s
+    return first_sentence[:140].rstrip(".,;:") + "."
+
 _STATUS_RE = re.compile(
     r"\b(status|nodes?|machines?|cluster|what'?s\s+online|who(?:'s|\s+is)\s+online|online\s+nodes?)\b",
     re.I,
@@ -501,6 +550,11 @@ async def route_intent(
     headers = tether_headers()
 
     try:
+        # 0. Natural conversational fast-path (greetings, smalltalk, thanks)
+        smalltalk = _match_smalltalk(cleaned)
+        if smalltalk is not None:
+            return IntentResult(reply=smalltalk, action="chat")
+
         # 1. Explicit runner dispatch takes priority (e.g. "ask codex to check node status")
         explicit = _match_explicit_dispatch(cleaned)
         if explicit is not None:
@@ -884,17 +938,17 @@ async def voice_session(ws: WebSocket) -> None:
 
                 status = str(job.get("status", "")).lower()
                 if status in terminal:
-                    summary = str(job.get("result_summary") or "").strip()
-                    if summary:
-                        summary = summary.splitlines()[0][:160]
+                    summary = _clean_spoken_summary(str(job.get("result_summary") or ""))
                     if status == "succeeded":
-                        msg = f"Update: your {runner} job {job_name} finished."
+                        msg = f"That's done. {summary}" if summary else "That's done, all clear."
                     elif status == "failed":
-                        msg = f"Heads up: your {runner} job {job_name} failed."
+                        msg = (
+                            f"Ran into a snag on that {runner} run. {summary}"
+                            if summary
+                            else f"Ran into a snag on that {runner} run. Check the logs when you have a second."
+                        )
                     else:
-                        msg = f"Your {runner} job {job_name} was canceled."
-                    if summary:
-                        msg = f"{msg} {summary}"
+                        msg = "Canceled that run."
                     try:
                         await speak_reply(msg, proactive=True)
                     except Exception:

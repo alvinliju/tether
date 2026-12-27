@@ -386,10 +386,24 @@ fn build_runner_command(job: &Job, job_dir: &Path) -> Result<(String, Vec<String
                     build_override_args(&tpl, &job.prompt)
                         .ok_or_else(|| "invalid TETHER_CODEX_CMD".to_string())?
                 } else {
-                    ("codex".to_string(), vec!["exec".to_string(), job.prompt.clone()])
+                    (
+                        "codex".to_string(),
+                        vec![
+                            "exec".to_string(),
+                            "--skip-git-repo-check".to_string(),
+                            job.prompt.clone(),
+                        ],
+                    )
                 }
             } else {
-                ("codex".to_string(), vec!["exec".to_string(), job.prompt.clone()])
+                (
+                    "codex".to_string(),
+                    vec![
+                        "exec".to_string(),
+                        "--skip-git-repo-check".to_string(),
+                        job.prompt.clone(),
+                    ],
+                )
             }
         }
         "grok" => {
