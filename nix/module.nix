@@ -248,14 +248,12 @@ in
       script = lib.concatStringsSep "\n" (
         [
           "tailscale serve reset || true"
-          "tailscale serve --bg --https=8443 --set-path=/v1 http://127.0.0.1:7420"
+          "tailscale serve --bg --https=8444 http://127.0.0.1:7420"
         ]
-        ++ lib.optionals cfg.voice.enable [
-          "tailscale serve --bg --https=8443 --set-path=/jarvis http://127.0.0.1:${toString cfg.voice.port}"
-          "tailscale serve --bg --https=8443 --set-path=/voice http://127.0.0.1:${toString cfg.voice.port}"
-        ]
+        ++ lib.optional cfg.voice.enable
+          "tailscale serve --bg --https=8443 http://127.0.0.1:${toString cfg.voice.port}"
         ++ lib.optional cfg.t3code.enable
-          "tailscale serve --bg --https=8443 --set-path=/ http://127.0.0.1:${toString cfg.t3code.port}"
+          "tailscale serve --bg --https=8445 http://127.0.0.1:${toString cfg.t3code.port}"
       );
     };
   };
