@@ -61,11 +61,14 @@ in
           ensureDBOwnership = true;
         }
       ];
-      authentication = lib.mkAfter ''
+      authentication = lib.mkBefore ''
         host tether tether 127.0.0.1/32 trust
         host tether tether ::1/128 trust
       '';
     };
+
+    # Allow port 7420 ONLY over Tailscale (never exposed to the public internet).
+    networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 7420 ];
 
     systemd.services.tether-server = {
       description = "Tether Control-Plane Server";
@@ -74,6 +77,8 @@ in
         ++ lib.optional cfg.enablePostgres "postgresql.service";
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
+
+      path = [ pkgs.tailscale ];
 
       environment = {
         TETHER_BIND = cfg.bind;
