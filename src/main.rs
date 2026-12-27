@@ -7,7 +7,6 @@ mod runner;
 mod scheduler;
 mod server;
 mod types;
-mod ui;
 
 use std::path::PathBuf;
 

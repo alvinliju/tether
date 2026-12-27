@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, Response};
+use axum::response::Response;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -25,7 +25,6 @@ use crate::types::{
     AppendLogRequest, CompleteJobRequest, EncryptedSecret, HeartbeatRequest, HeartbeatResponse,
     Job, LogEntry, NodeInfo, RunnerKind, SubmitJobRequest, TailscalePeer, UpsertSecretRequest,
 };
-use crate::ui::DASHBOARD_HTML;
 
 pub struct ServerConfig {
     pub bind: String,
@@ -108,7 +107,7 @@ pub async fn run(cfg: ServerConfig) -> Result<(), Box<dyn std::error::Error + Se
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let app = Router::new()
-        .route("/", get(dashboard))
+        .route("/", get(index))
         .route("/v1/health", get(health))
         .nest("/v1", api_protected)
         .layer(CorsLayer::permissive())
@@ -161,8 +160,18 @@ fn header_matches_token(headers: &HeaderMap, expected: &str) -> bool {
     bearer.trim() == expected
 }
 
-async fn dashboard() -> Html<&'static str> {
-    Html(DASHBOARD_HTML)
+async fn index() -> Json<serde_json::Value> {
+    Json(json!({
+        "service": "tether",
+        "version": env!("CARGO_PKG_VERSION"),
+        "endpoints": [
+            "/v1/health",
+            "/v1/nodes",
+            "/v1/jobs",
+            "/v1/secrets",
+            "/v1/tailscale/peers"
+        ]
+    }))
 }
 
 async fn health() -> Json<serde_json::Value> {
