@@ -13,8 +13,7 @@ let
     ps.httpx
     ps.python-multipart
     ps.websockets
-    ps.numpy
-  ] ++ lib.optional (ps ? onnxruntime) ps.onnxruntime);
+  ]);
 in
 {
   options.services.tether = {
