@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -134,6 +135,89 @@ def default_dispatch_runner() -> str:
 
 def tts_local_first() -> bool:
     return _env("TTS_LOCAL_FIRST", "true").lower() not in {"0", "false", "no", "off"}
+
+
+def local_stt_enabled() -> bool:
+    """Use the local CPU Moonshine model when installed, unless explicitly disabled."""
+    setting = _env("LOCAL_STT_ENABLED", "auto").lower()
+    if setting in {"0", "false", "no", "off"}:
+        return False
+    if setting in {"1", "true", "yes", "on"}:
+        return importlib.util.find_spec("moonshine_voice") is not None
+    return importlib.util.find_spec("moonshine_voice") is not None
+
+
+_moonshine_lock = threading.RLock()
+_moonshine_transcriber: Any = None
+
+
+def _get_moonshine_transcriber() -> Any:
+    """Load Moonshine v2 Small once; model files are cached under the service HOME."""
+    global _moonshine_transcriber
+    with _moonshine_lock:
+        if _moonshine_transcriber is None:
+            from moonshine_voice import ModelArch, Transcriber, get_model_for_language
+
+            model_path, model_arch = get_model_for_language("en", ModelArch.SMALL_STREAMING)
+            _moonshine_transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
+        return _moonshine_transcriber
+
+
+def _decode_audio_for_moonshine(audio_bytes: bytes) -> Any:
+    """Decode uploaded audio into mono float32 16 kHz PCM for Moonshine."""
+    import numpy as np
+
+    if audio_bytes[:4] == b"RIFF":
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wav:
+                channels = wav.getnchannels()
+                sample_width = wav.getsampwidth()
+                sample_rate = wav.getframerate()
+                if sample_width == 2 and sample_rate == 16000:
+                    raw = wav.readframes(wav.getnframes())
+                    pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                    if channels > 1:
+                        pcm = pcm.reshape(-1, channels).mean(axis=1)
+                    return pcm
+        except Exception as exc:
+            logger.debug("Direct WAV decode for Moonshine failed; trying ffmpeg: %s", exc)
+
+    decoded = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-acodec",
+            "pcm_f32le",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "pipe:1",
+        ],
+        input=audio_bytes,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+        timeout=30,
+    )
+    return np.frombuffer(decoded.stdout, dtype=np.float32)
+
+
+def _transcribe_with_moonshine(audio_bytes: bytes) -> str:
+    pcm = _decode_audio_for_moonshine(audio_bytes)
+    if pcm.size == 0:
+        return ""
+    # Moonshine's transcriber is stateful and isn't safe for concurrent calls.
+    with _moonshine_lock:
+        transcriber = _get_moonshine_transcriber()
+        result = transcriber.transcribe_without_streaming(pcm, 16000)
+    return " ".join(line.text for line in result.lines).strip()
 
 
 _chotu_lock = threading.Lock()
@@ -357,13 +441,25 @@ async def transcribe_audio(
     backends: list[dict[str, Any]] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[str, str]:
-    """Transcribe audio bytes via the first healthy Speaches/MLX GPU backend."""
+    """Transcribe locally with warm Moonshine, then fail over to a Speaches/MLX worker."""
     if not audio_bytes:
         return "", ""
 
+    local_error: Exception | None = None
+    if backends is None and local_stt_enabled():
+        try:
+            text = await asyncio.to_thread(_transcribe_with_moonshine, audio_bytes)
+            return text, "core-hel1-local-moonshine"
+        except Exception as exc:
+            local_error = exc
+            logger.warning("Local Moonshine STT failed; trying remote workers: %s", exc)
+
     active_backends = backends if backends is not None else await pick_gpu_backends()
     if not active_backends:
-        raise NoGpuBackendError("No GPU voice backends available")
+        detail = "No GPU voice backends available"
+        if local_error is not None:
+            detail += f"; local Moonshine failed: {local_error}"
+        raise NoGpuBackendError(detail)
 
     own_client = client is None
     if own_client:
@@ -567,6 +663,22 @@ app.add_middleware(
 )
 
 
+@app.on_event("startup")
+async def prewarm_local_stt() -> None:
+    """Load Moonshine before the first voice turn so cold model startup is off the request path."""
+    if not local_stt_enabled():
+        logger.info("Local Moonshine STT is disabled or unavailable")
+        return
+    try:
+        await asyncio.to_thread(_get_moonshine_transcriber)
+        logger.info("Local Moonshine v2 Small STT is warm")
+    except Exception as exc:
+        logger.warning(
+            "Could not prewarm local Moonshine STT; remote worker failover remains available: %s",
+            exc,
+        )
+
+
 @app.get("/jam")
 @app.get("/jam/")
 @app.get("/jarvis")
@@ -593,6 +705,11 @@ async def voice_health() -> dict[str, Any]:
         "ok": True,
         "name": "Jam",
         "default_voice": default_voice(),
+        "local_stt": {
+            "enabled": local_stt_enabled(),
+            "engine": "moonshine-v2-small" if local_stt_enabled() else None,
+            "ready": _moonshine_transcriber is not None,
+        },
         "local_tts": "chotu-tts" if _chotu_available() else None,
         "gpu_backends": backends,
         "brain_mode": orchestrator.brain_mode(backends=backends),

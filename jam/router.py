@@ -109,8 +109,9 @@ _HOST_INSPECT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Preferred fast 3B-8B model substrings when auto-selecting from Ollama /api/tags.
+# Preferred small conversational models when auto-selecting from Ollama /api/tags.
 _FAST_MODEL_HINTS = (
+    "qwen2.5:1.5b",
     "qwen2.5:3b",
     "qwen2.5:7b",
     "qwen3:4b",
@@ -262,6 +263,7 @@ class LocalConversationBrain:
         self.api_key = (
             api_key if api_key is not None else os.getenv("JAM_FAST_LLM_API_KEY", "")
         ).strip()
+        self.keep_alive = os.getenv("JAM_FAST_LLM_KEEP_ALIVE", "30m").strip() or "30m"
         self.preferred_hosts = tuple(_norm_host(h) for h in preferred_hosts)
         self.connect_timeout = connect_timeout
         self.cache_ttl = cache_ttl
@@ -283,6 +285,7 @@ class LocalConversationBrain:
             "available": bool(self._cached_url),
             "url": self._cached_url,
             "model": self._cached_model,
+            "keep_alive": self.keep_alive,
             "configured": bool(self._explicit_url),
             "cache_valid": time.monotonic() < self._cache_expires_at,
         }
@@ -436,6 +439,7 @@ class LocalConversationBrain:
             "stream": True,
             "max_tokens": 160,
             "temperature": 0.6,
+            "keep_alive": self.keep_alive,
         }
 
         cancel_event = asyncio.Event()

@@ -252,6 +252,10 @@ class JamHarness:
             "- You are Jam. Never say you are Codex, Claude, Grok, or an AI language model.\n"
             "- Never use em dashes in your output.\n"
             "- Keep normal replies to 1 to 3 crisp, natural spoken sentences with zero markdown, bullets, or code blocks.\n"
+            "- Lead with the answer, result, or action. Never use generic service-desk openers like 'How can I assist?' or 'What can I help with?'.\n"
+            "- Do not add a routine open-ended question to greetings, answers, or completed work. Ask only a specific question that is needed to proceed.\n"
+            "- Carry recent conversation and background updates forward. Surface a relevant blocker, result, or next step when the context supports it, without inventing status or claiming unverified work.\n"
+            "- If Alvin has already authorized a clear next step, take it instead of asking whether to do it.\n"
             "- Fleet inspection is strictly read-only."
             f"{eval_block}"
         )
@@ -282,7 +286,7 @@ class JamHarness:
         """Execute a Tier 1 reflex and return `(reply_text, action, job_id, tool_event)`."""
         if intent == "greeting":
             return (
-                "Hey Alvin! Good to hear you, what are we getting into?",
+                "Hey Alvin. I'm here, and I'll get straight to the useful bit.",
                 "chat",
                 None,
                 None,
@@ -296,14 +300,14 @@ class JamHarness:
             )
         if intent == "how_are_you":
             return (
-                "Doing great and running smooth on core-hel1. What's on your mind?",
+                "I'm here and ready, Alvin. I'll keep the updates useful and get straight to the work.",
                 "chat",
                 None,
                 None,
             )
         if intent == "thanks":
             return (
-                "Anytime, Alvin. Holler whenever you need me.",
+                "Anytime, Alvin.",
                 "chat",
                 None,
                 None,
@@ -469,7 +473,14 @@ class JamHarness:
             memories = await self.identity.mem0_search(cleaned_input, limit=4)
             recent = self.store.recent_turns(limit=10)
             history = [
-                {"role": t["role"], "content": t["content"]}
+                {
+                    "role": t["role"],
+                    "content": (
+                        f"[Background update] {t['content']}"
+                        if t.get("source") == "proactive" and t["role"] == "assistant"
+                        else t["content"]
+                    ),
+                }
                 for t in recent[:-1]
                 if t.get("role") in {"user", "assistant"}
             ]

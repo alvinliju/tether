@@ -240,6 +240,7 @@ in
         pkgs.nodejs_22
         pkgs.openssh
         pkgs.git
+        pkgs.ffmpeg
       ];
 
       environment = {
@@ -247,6 +248,7 @@ in
         TETHER_SERVER = "http://127.0.0.1:7420";
         DEFAULT_VOICE = cfg.voice.defaultVoice;
         VOICE_GPU_URLS = lib.concatStringsSep "," cfg.voice.fallbackGpuUrls;
+        LOCAL_STT_ENABLED = "auto";
         JAM_DB_PATH = "/var/lib/tether/jam.db";
         JAM_MEMORY_DIR = "/var/lib/tether/jam-memory";
         MEMORY_URL = "http://127.0.0.1:${toString cfg.memory.port}";
