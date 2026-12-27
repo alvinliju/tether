@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -16,6 +17,7 @@ VOICE_DIR = Path(__file__).resolve().parent
 if str(VOICE_DIR) not in sys.path:
     sys.path.insert(0, str(VOICE_DIR))
 
+import orchestrator  # noqa: E402
 import server  # noqa: E402
 
 
@@ -307,6 +309,41 @@ class GatewayEndpointTests(unittest.TestCase):
             self.assertEqual(r_health.status_code, 200)
             self.assertTrue(r_health.json()["ok"])
             self.assertEqual(r_health.json()["default_voice"], "am_adam")
+            self.assertIn("brain_mode", r_health.json())
+
+    def test_session_history_and_reset_endpoints(self) -> None:
+        server.orchestrator.reset()
+        server.orchestrator.session.add_message("user", "Hey Jarvis")
+        server.orchestrator.record_proactive_event("Build finished cleanly.")
+
+        r_hist = self.client.get("/voice/session/history")
+        self.assertEqual(r_hist.status_code, 200)
+        msgs = r_hist.json()["messages"]
+        self.assertEqual(len(msgs), 2)
+        self.assertIn("Build finished cleanly.", msgs[1]["content"])
+
+        r_reset = self.client.post("/voice/session/reset")
+        self.assertEqual(r_reset.status_code, 200)
+        self.assertEqual(r_reset.json()["messages"], [])
+        self.assertEqual(self.client.get("/voice/session/history").json()["messages"], [])
+
+    def test_websocket_empty_transcript_is_silent(self) -> None:
+        with (
+            patch.object(
+                server, "transcribe_audio", new=AsyncMock(return_value=("", "alvin-nix"))
+            ),
+            patch.object(server, "synthesize_speech", new=AsyncMock()) as mock_tts,
+        ):
+            with self.client.websocket_connect("/voice/session") as ws:
+                ws.send_bytes(b"silent-audio-frame")
+                msg1 = ws.receive_json()
+                self.assertEqual(msg1["type"], "transcript")
+                self.assertEqual(msg1["text"], "")
+                msg2 = ws.receive_json()
+                self.assertEqual(msg2["type"], "silence")
+                msg3 = ws.receive_json()
+                self.assertEqual(msg3["type"], "turn_done")
+            mock_tts.assert_not_awaited()
 
     def test_websocket_text_turn_browser_tts_fallback(self) -> None:
         with (
@@ -381,6 +418,223 @@ class GatewayEndpointTests(unittest.TestCase):
                 self.assertEqual(ws.receive_bytes(), b"audio-chunk-1")
                 self.assertEqual(ws.receive_bytes(), b"audio-chunk-2")
                 self.assertEqual(ws.receive_json()["type"], "turn_done")
+
+
+class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.session_file = Path(self._tmpdir.name) / "jarvis-session.json"
+        self.orch = orchestrator.JarvisOrchestrator(session_file=self.session_file)
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    async def test_greetings_and_casual_chat_never_dispatch_codex(self) -> None:
+        dispatched: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            dispatched.append(f"{request.method} {request.url.path}")
+            return httpx.Response(201, json={"id": "should-not-happen"})
+
+        casual_utterances = [
+            "Hello, Hi.",
+            "Hey Jarvis",
+            "Good morning!",
+            "How are you?",
+            "Just got back from grabbing coffee",
+            "Nice weather outside today",
+        ]
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            for utterance in casual_utterances:
+                res = await self.orch.handle_turn(utterance, client=client, use_brain=False)
+                self.assertEqual(res.action, "chat", msg=utterance)
+                self.assertIsNone(res.job_id, msg=utterance)
+
+        self.assertEqual(dispatched, [])
+
+    async def test_multi_turn_session_retention_and_persistence(self) -> None:
+        seen_histories: list[list[dict[str, str]]] = []
+
+        async def fake_brain(messages, system_prompt, backends=None, client=None):
+            seen_histories.append(list(messages))
+            if len(seen_histories) == 1:
+                return "Got it, we are focusing on the Tether voice gateway."
+            return "Still focused on the Tether voice gateway, ready when you are."
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/nodes":
+                return httpx.Response(200, json=[])
+            if request.url.path == "/v1/jobs":
+                return httpx.Response(200, json=[])
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch.object(orchestrator, "call_brain", new=fake_brain):
+                r1 = await self.orch.handle_turn(
+                    "We are working on the Tether voice gateway.", client=client, use_brain=True
+                )
+                r2 = await self.orch.handle_turn(
+                    "What are we working on again?", client=client, use_brain=True
+                )
+
+        self.assertEqual(r1.action, "chat")
+        self.assertEqual(r2.action, "chat")
+        self.assertEqual(len(seen_histories[0]), 1)
+        self.assertEqual(len(seen_histories[1]), 3)  # user1, assistant1, user2
+        self.assertEqual(seen_histories[1][0]["content"], "We are working on the Tether voice gateway.")
+
+        # Verify JSON persistence across restart
+        reloaded = orchestrator.JarvisOrchestrator(session_file=self.session_file)
+        self.assertEqual(len(reloaded.history()), 4)
+        self.assertEqual(reloaded.history()[0]["content"], "We are working on the Tether voice gateway.")
+
+    async def test_brain_tool_calls_dispatch_remember_cancel(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def tether_handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode()) if request.content else None
+            calls.append((request.method, request.url.path, body))
+            if request.method == "GET" and request.url.path == "/v1/nodes":
+                return httpx.Response(200, json=[])
+            if request.method == "GET" and request.url.path == "/v1/jobs":
+                return httpx.Response(
+                    200,
+                    json=[{"id": "job-99", "name": "deploy-api", "status": "running", "created_at": "2026-12-27T12:00:00Z"}],
+                )
+            if request.method == "POST" and request.url.path == "/v1/jobs":
+                return httpx.Response(201, json={"id": "job-42", "name": "voice-fix-auth", "runner": body["runner"]})
+            if request.method == "POST" and request.url.path == "/v1/jobs/job-99/cancel":
+                return httpx.Response(200, json={"ok": True})
+            if request.method == "POST" and request.url.path == "/memory/add":
+                return httpx.Response(200, json={"ok": True})
+            if request.method == "POST" and request.url.path == "/memory/search":
+                return httpx.Response(200, json={"results": []})
+            return httpx.Response(404)
+
+        tool_outputs = [
+            json.dumps({
+                "tool": "dispatch_job",
+                "runner": "codex",
+                "prompt": "fix auth middleware",
+                "repo": "tether",
+                "say": "On it, spinning up a codex worker for auth.",
+            }),
+            "```json\n" + json.dumps({
+                "tool": "remember",
+                "fact": "Alvin prefers concise spoken replies.",
+                "say": "Got it, I'll remember that.",
+            }) + "\n```",
+            json.dumps({
+                "tool": "cancel_job",
+                "job_id": "job-99",
+                "say": "Canceled deploy-api.",
+            }),
+        ]
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(tether_handler)) as client:
+            with patch.object(orchestrator, "call_brain", new=AsyncMock(side_effect=tool_outputs)):
+                r_dispatch = await self.orch.handle_turn(
+                    "Spin up codex to fix auth middleware",
+                    client=client,
+                    memory_client=client,
+                    use_brain=True,
+                )
+                r_remember = await self.orch.handle_turn(
+                    "Remember that I prefer concise spoken replies",
+                    client=client,
+                    memory_client=client,
+                    use_brain=True,
+                )
+                r_cancel = await self.orch.handle_turn(
+                    "Cancel the deploy job",
+                    client=client,
+                    memory_client=client,
+                    use_brain=True,
+                )
+
+        self.assertEqual(r_dispatch.action, "dispatch")
+        self.assertEqual(r_dispatch.job_id, "job-42")
+        self.assertEqual(r_dispatch.runner, "codex")
+        self.assertIn("spinning up", r_dispatch.reply)
+
+        self.assertEqual(r_remember.action, "memory_add")
+        self.assertEqual(r_remember.reply, "Got it, I'll remember that.")
+
+        self.assertEqual(r_cancel.action, "cancel")
+        self.assertEqual(r_cancel.job_id, "job-99")
+        self.assertEqual(r_cancel.reply, "Canceled deploy-api.")
+
+    async def test_graceful_fallback_when_chat_completions_unavailable(self) -> None:
+        def brain_down_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(503, json={"detail": "No local brain available"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(brain_down_handler)) as brain_client:
+            with patch.dict(
+                os.environ,
+                {"JARVIS_LLM_URL": "http://127.0.0.1:9999", "JARVIS_BRAIN_CLI": "none"},
+                clear=False,
+            ):
+                reply = await orchestrator.call_brain(
+                    [{"role": "user", "content": "Hello, Hi."}],
+                    "You are Jarvis.",
+                    backends=[{"name": "alvin-nix", "url": "http://100.64.0.10:8000"}],
+                    client=brain_client,
+                )
+        self.assertIsNone(reply)
+
+        # Full handle_turn falls back cleanly without crashing or dispatching
+        def tether_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/nodes":
+                return httpx.Response(200, json=[])
+            if request.url.path == "/v1/jobs":
+                return httpx.Response(200, json=[])
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(tether_handler)) as client:
+            with patch.object(orchestrator, "call_brain", new=AsyncMock(return_value=None)):
+                res = await self.orch.handle_turn("Hello, Hi.", client=client, use_brain=True)
+        self.assertEqual(res.action, "chat")
+        self.assertEqual(res.brain, "deterministic")
+        self.assertIsNone(res.job_id)
+
+    def test_merge_fleet_nodes_combines_tether_and_tailscale(self) -> None:
+        tether_nodes = [
+            {
+                "id": "n1",
+                "hostname": "lemons-macbook-air",
+                "tailscale_ip": "100.64.0.10",
+                "status": "online",
+                "tags": ["voice-gpu"],
+            }
+        ]
+        ts_peers = [
+            {
+                "hostname": "lemons-macbook-air",
+                "tailscale_ip": "100.64.0.10",
+                "os": "macOS",
+                "online": True,
+            },
+            {
+                "hostname": "core-hel1",
+                "tailscale_ip": "100.64.0.2",
+                "os": "linux",
+                "online": True,
+            },
+            {
+                "hostname": "alvin-nix",
+                "tailscale_ip": "100.64.0.3",
+                "os": "linux",
+                "online": False,
+            },
+        ]
+        merged = orchestrator.merge_fleet_nodes(tether_nodes, ts_peers)
+        self.assertEqual(len(merged), 3)
+        by_name = {m["hostname"]: m for m in merged}
+        self.assertTrue(by_name["lemons-macbook-air"]["tether_agent"])
+        self.assertEqual(by_name["lemons-macbook-air"]["os"], "macOS")
+        self.assertFalse(by_name["core-hel1"]["tether_agent"])
+        self.assertTrue(by_name["core-hel1"]["online"])
+        self.assertFalse(by_name["alvin-nix"]["online"])
 
 
 if __name__ == "__main__":

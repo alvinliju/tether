@@ -178,6 +178,8 @@ in
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
+      path = [ pkgs.tailscale ];
+
       environment = {
         TETHER_SERVER = "http://127.0.0.1:7420";
         DEFAULT_VOICE = cfg.voice.defaultVoice;

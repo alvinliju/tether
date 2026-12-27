@@ -24,6 +24,33 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+try:
+    from .orchestrator import (
+        IntentResult,
+        JarvisOrchestrator,
+        JarvisSession,
+        _CANCEL_RE,
+        _JOBS_RE,
+        _STATUS_RE,
+        _match_recall,
+        _match_remember,
+        is_fast_smalltalk,
+        match_smalltalk,
+    )
+except ImportError:
+    from orchestrator import (  # type: ignore[no-redef]
+        IntentResult,
+        JarvisOrchestrator,
+        JarvisSession,
+        _CANCEL_RE,
+        _JOBS_RE,
+        _STATUS_RE,
+        _match_recall,
+        _match_remember,
+        is_fast_smalltalk,
+        match_smalltalk,
+    )
+
 logger = logging.getLogger("tether.voice")
 logging.basicConfig(
     level=os.getenv("VOICE_LOG_LEVEL", "INFO").upper(),
@@ -85,20 +112,14 @@ def voice_gpu_port() -> int:
 
 def default_dispatch_runner() -> str:
     runner = _env("DEFAULT_DISPATCH_RUNNER", "codex").lower()
-    return runner if runner in {"codex", "agy", "grok", "shell"} else "codex"
+    return runner if runner in {"codex", "claude", "grok", "agy", "shell"} else "codex"
 
 
 class NoGpuBackendError(RuntimeError):
     """Raised when no GPU voice backend is reachable."""
 
 
-@dataclass
-class IntentResult:
-    reply: str
-    action: str
-    job_id: str | None = None
-    job_name: str | None = None
-    runner: str | None = None
+orchestrator = JarvisOrchestrator()
 
 
 class TTSRequest(BaseModel):
@@ -348,62 +369,11 @@ def _count_word(n: int) -> str:
     return words.get(n, str(n))
 
 
-_EXPLICIT_DISPATCH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"^(?:please\s+)?(?:ask|tell|have)\s+codex(?:\s+to)?\s+(.+)$", re.I), "codex"),
-    (re.compile(r"^(?:please\s+)?(?:run|use|start)\s+codex(?:\s+to)?\s+(.+)$", re.I), "codex"),
-    (re.compile(r"^codex[,:\s]+(.+)$", re.I), "codex"),
-    (re.compile(r"^(?:please\s+)?(?:ask|tell|have)\s+grok(?:\s+to)?\s+(.+)$", re.I), "grok"),
-    (re.compile(r"^(?:please\s+)?(?:run|use|start)\s+grok(?:\s+to)?\s+(.+)$", re.I), "grok"),
-    (re.compile(r"^grok[,:\s]+(.+)$", re.I), "grok"),
-    (re.compile(r"^(?:please\s+)?(?:ask|tell|have)\s+(?:agy|antigravity)(?:\s+to)?\s+(.+)$", re.I), "agy"),
-    (re.compile(r"^(?:please\s+)?(?:run|use|start)\s+(?:agy|antigravity)(?:\s+to)?\s+(.+)$", re.I), "agy"),
-    (re.compile(r"^(?:agy|antigravity)[,:\s]+(.+)$", re.I), "agy"),
-    (re.compile(r"^(?:please\s+)?(?:run|execute)\s+(?:a\s+)?(?:shell|bash|command)(?:\s+to)?\s+(.+)$", re.I), "shell"),
-    (re.compile(r"^shell[,:\s]+(.+)$", re.I), "shell"),
-]
-
-_REMEMBER_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"^(?:please\s+)?remember\s+that\s+(.+)$", re.I),
-    re.compile(r"^(?:please\s+)?remember[,:\s]+(.+)$", re.I),
-]
-
-_RECALL_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"^(?:please\s+)?what\s+do\s+you\s+remember(?:\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
-    re.compile(r"^(?:please\s+)?do\s+you\s+remember(?:\s+anything\s+about|\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
-    re.compile(r"^(?:please\s+)?recall(?:\s+anything\s+about|\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
-]
-
-_GREETING_RE = re.compile(
-    r"^(?:hey|hi|hello|yo|sup|good\s+(?:morning|afternoon|evening)|jarvis|ultron|tether)"
-    r"(?:\s+(?:jarvis|ultron|tether|there|man|buddy))?[\?\.\!\,]*$",
-    re.I,
-)
-_HOW_ARE_YOU_RE = re.compile(
-    r"^(?:how\s+are\s+you|how(?:'s|\s+is)\s+it\s+going|what(?:'s|\s+is)\s+up|you\s+there|are\s+you\s+up|are\s+you\s+alive)[\?\.\!]*$",
-    re.I,
-)
-_WHO_ARE_YOU_RE = re.compile(
-    r"^(?:who\s+are\s+you|what\s+are\s+you|introduce\s+yourself)[\?\.\!]*$",
-    re.I,
-)
-_THANKS_RE = re.compile(
-    r"^(?:thanks|thank\s+you|cheers|nice|awesome|cool|great|perfect|good\s+job)(?:\s+(?:jarvis|ultron|tether))?[\?\.\!]*$",
-    re.I,
-)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 def _match_smalltalk(text: str) -> str | None:
-    """Instant, natural Jarvis/Ultron replies for casual speech without spawning a coding job."""
-    if _GREETING_RE.match(text):
-        return "Online and listening. What are we working on?"
-    if _HOW_ARE_YOU_RE.match(text):
-        return "All systems nominal, quiet as ever. Give me a target."
-    if _WHO_ARE_YOU_RE.match(text):
-        return "I am Tether, running across your tailnet. Give me a task, ask for cluster status, or tell me what to remember."
-    if _THANKS_RE.match(text):
-        return "Anytime."
-    return None
+    return match_smalltalk(text)
 
 
 def _clean_spoken_summary(raw: str) -> str:
@@ -422,345 +392,26 @@ def _clean_spoken_summary(raw: str) -> str:
     first_sentence = split_sentences(s)[0] if split_sentences(s) else s
     return first_sentence[:140].rstrip(".,;:") + "."
 
-_STATUS_RE = re.compile(
-    r"\b(status|nodes?|machines?|cluster|what'?s\s+online|who(?:'s|\s+is)\s+online|online\s+nodes?)\b",
-    re.I,
-)
-_JOBS_RE = re.compile(
-    r"\b(jobs?|what'?s\s+running|whats\s+running|active\s+jobs?|recent\s+jobs?|job\s+queue|queue)\b",
-    re.I,
-)
-_CANCEL_RE = re.compile(
-    r"\b(cancel|abort|stop\s+(?:the\s+|latest\s+|current\s+)?job)\b",
-    re.I,
-)
-
-
-def _match_explicit_dispatch(text: str) -> tuple[str, str] | None:
-    for pattern, runner in _EXPLICIT_DISPATCH_PATTERNS:
-        m = pattern.match(text)
-        if m:
-            prompt = m.group(1).strip()
-            if prompt:
-                return runner, prompt
-    return None
-
-
-def _short_job_name(prompt: str, runner: str) -> str:
-    words = re.findall(r"[A-Za-z0-9_-]+", prompt)
-    if not words:
-        return f"voice-{runner}"
-    snippet = "-".join(words[:5]).lower()
-    return f"voice-{snippet[:42]}"
-
-
-def _match_remember(text: str) -> str | None:
-    for pattern in _REMEMBER_PATTERNS:
-        m = pattern.match(text)
-        if m:
-            fact = m.group(1).strip()
-            if fact:
-                return fact
-    return None
-
-
-def _match_recall(text: str) -> str | None:
-    for pattern in _RECALL_PATTERNS:
-        m = pattern.match(text)
-        if m:
-            query = m.group(1).strip()
-            if query:
-                return query
-    return None
-
-
-def _format_spoken_memories(query: str, results: list[dict[str, Any]]) -> str:
-    texts = [str(item.get("text") or "").strip() for item in results if isinstance(item, dict)]
-    texts = [t for t in texts if t]
-    if not texts:
-        return f"I don't have any memories about {query}."
-    formatted: list[str] = []
-    for t in texts[:3]:
-        if t[-1] not in ".!?":
-            t = f"{t}."
-        formatted.append(t)
-    return f"Here's what I remember: {' '.join(formatted)}"
-
-
-async def _fetch_relevant_memories(
-    query: str,
-    limit: int = 3,
-    memory_client: httpx.AsyncClient | None = None,
-) -> list[str]:
-    """Best-effort memory lookup (1s cap) for enriching dispatched agent prompts."""
-    mem_base = memory_url()
-    if not mem_base or not query.strip():
-        return []
-
-    own_mem_client = memory_client is None
-    cli = httpx.AsyncClient(timeout=MEMORY_TIMEOUT) if own_mem_client else memory_client
-    try:
-        resp = await asyncio.wait_for(
-            cli.post(
-                f"{mem_base}/memory/search",
-                json={"query": query, "user_id": memory_user_id(), "limit": limit},
-            ),
-            timeout=1.0,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        raw_results = payload.get("results") if isinstance(payload, dict) else []
-        if not isinstance(raw_results, list):
-            return []
-        memories: list[str] = []
-        for item in raw_results[:limit]:
-            if isinstance(item, dict):
-                txt = str(item.get("text") or "").strip()
-                if txt:
-                    memories.append(txt)
-        return memories
-    except Exception as exc:
-        logger.debug("Best-effort memory lookup skipped: %s", exc)
-        return []
-    finally:
-        if own_mem_client:
-            await cli.aclose()
-
 
 async def route_intent(
     text: str,
     client: httpx.AsyncClient | None = None,
     memory_client: httpx.AsyncClient | None = None,
+    *,
+    backends: list[dict[str, Any]] | None = None,
+    use_brain: bool | None = None,
 ) -> IntentResult:
-    """Route a spoken or typed command against the Tether server."""
-    cleaned = re.sub(r"\s+", " ", (text or "").strip())
-    if not cleaned:
-        return IntentResult(reply="I didn't catch that. Try again.", action="noop")
-
-    # Strip polite wake-word prefix if present
-    cleaned = re.sub(r"^(?:hey\s+|ok\s+)?jarvis[,:\s]+", "", cleaned, flags=re.I).strip()
-    if not cleaned:
-        return IntentResult(reply="Listening. What would you like me to do?", action="noop")
-
-    own_client = client is None
-    if own_client:
-        client = httpx.AsyncClient(timeout=TETHER_TIMEOUT)
-
-    base = tether_server_url()
-    headers = tether_headers()
-
-    try:
-        # 0. Natural conversational fast-path (greetings, smalltalk, thanks)
-        smalltalk = _match_smalltalk(cleaned)
-        if smalltalk is not None:
-            return IntentResult(reply=smalltalk, action="chat")
-
-        # 1. Explicit runner dispatch takes priority (e.g. "ask codex to check node status")
-        explicit = _match_explicit_dispatch(cleaned)
-        if explicit is not None:
-            runner, prompt = explicit
-            return await _dispatch_job(
-                client, base, headers, runner, prompt, memory_client=memory_client
-            )
-
-        # 1b. Memory: store a fact ("remember that ..." / "remember ...")
-        remember_fact = _match_remember(cleaned)
-        if remember_fact is not None:
-            mem_base = memory_url()
-            if not mem_base:
-                return IntentResult(
-                    reply="Memory service is not configured.",
-                    action="error",
-                )
-            mem_cli = memory_client or client
-            try:
-                resp = await mem_cli.post(
-                    f"{mem_base}/memory/add",
-                    json={
-                        "text": remember_fact,
-                        "user_id": memory_user_id(),
-                        "source": "voice",
-                    },
-                )
-                resp.raise_for_status()
-                return IntentResult(
-                    reply="Got it, I'll remember that.",
-                    action="memory_add",
-                )
-            except Exception as exc:
-                logger.warning("Memory add failed: %s", exc)
-                return IntentResult(
-                    reply="I couldn't reach the memory service right now.",
-                    action="error",
-                )
-
-        # 1c. Memory: recall ("what do you remember about ..." / "recall ...")
-        recall_query = _match_recall(cleaned)
-        if recall_query is not None:
-            mem_base = memory_url()
-            if not mem_base:
-                return IntentResult(
-                    reply="Memory service is not configured.",
-                    action="error",
-                )
-            mem_cli = memory_client or client
-            try:
-                resp = await mem_cli.post(
-                    f"{mem_base}/memory/search",
-                    json={
-                        "query": recall_query,
-                        "user_id": memory_user_id(),
-                        "limit": 3,
-                    },
-                )
-                resp.raise_for_status()
-                payload = resp.json() if resp.content else {}
-                results = payload.get("results", []) if isinstance(payload, dict) else []
-                return IntentResult(
-                    reply=_format_spoken_memories(recall_query, results),
-                    action="memory_search",
-                )
-            except Exception as exc:
-                logger.warning("Memory search failed: %s", exc)
-                return IntentResult(
-                    reply="I couldn't reach the memory service right now.",
-                    action="error",
-                )
-
-        # 2. Cancel latest active job
-        if _CANCEL_RE.search(cleaned):
-            resp = await client.get(f"{base}/v1/jobs", headers=headers)
-            resp.raise_for_status()
-            jobs = resp.json() if isinstance(resp.json(), list) else []
-            active = [
-                j for j in jobs if str(j.get("status", "")).lower() in {"running", "queued"}
-            ]
-            if not active:
-                return IntentResult(reply="There are no active jobs to cancel.", action="cancel")
-            active.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
-            target = active[0]
-            job_id = str(target["id"])
-            job_name = str(target.get("name") or job_id[:8])
-            cancel_resp = await client.post(
-                f"{base}/v1/jobs/{job_id}/cancel",
-                headers=headers,
-            )
-            cancel_resp.raise_for_status()
-            return IntentResult(
-                reply=f"Canceled {job_name}.",
-                action="cancel",
-                job_id=job_id,
-                job_name=job_name,
-            )
-
-        # 3. Cluster status / nodes
-        if _STATUS_RE.search(cleaned):
-            resp = await client.get(f"{base}/v1/nodes", headers=headers)
-            resp.raise_for_status()
-            nodes = resp.json() if isinstance(resp.json(), list) else []
-            online = [n for n in nodes if str(n.get("status", "")).lower() == "online"]
-            if not online:
-                return IntentResult(
-                    reply="No machines are online right now.",
-                    action="status",
-                )
-            names = [str(n.get("hostname") or n.get("id") or "unknown") for n in online]
-            noun = "machine is" if len(online) == 1 else "machines are"
-            reply = f"{_count_word(len(online))} {noun} online: {_human_join(names)}. All clear."
-            return IntentResult(reply=reply, action="status")
-
-        # 4. Recent / active jobs
-        if _JOBS_RE.search(cleaned):
-            resp = await client.get(f"{base}/v1/jobs", headers=headers)
-            resp.raise_for_status()
-            jobs = resp.json() if isinstance(resp.json(), list) else []
-            if not jobs:
-                return IntentResult(reply="No jobs have been run yet.", action="jobs")
-            jobs_sorted = sorted(
-                jobs,
-                key=lambda j: str(j.get("created_at") or ""),
-                reverse=True,
-            )
-            running = [j for j in jobs_sorted if str(j.get("status", "")).lower() == "running"]
-            queued = [j for j in jobs_sorted if str(j.get("status", "")).lower() == "queued"]
-            if running or queued:
-                parts: list[str] = []
-                if running:
-                    names = [str(j.get("name") or j.get("runner") or "job") for j in running[:3]]
-                    parts.append(
-                        f"{len(running)} running: {_human_join(names)}"
-                    )
-                if queued:
-                    parts.append(f"{len(queued)} queued")
-                return IntentResult(
-                    reply=f"Currently {', and '.join(parts)}.",
-                    action="jobs",
-                )
-            latest = jobs_sorted[0]
-            latest_name = str(latest.get("name") or latest.get("runner") or "the latest job")
-            latest_status = str(latest.get("status") or "finished").lower()
-            return IntentResult(
-                reply=f"No active jobs. The latest job, {latest_name}, {latest_status}.",
-                action="jobs",
-            )
-
-        # 5. Default: dispatch as a coding task to default runner (codex)
-        return await _dispatch_job(
-            client,
-            base,
-            headers,
-            default_dispatch_runner(),
-            cleaned,
-            memory_client=memory_client,
-        )
-
-    except httpx.HTTPStatusError as exc:
-        logger.warning("Tether HTTP error: %s", exc)
-        return IntentResult(
-            reply=f"Tether returned an error: HTTP {exc.response.status_code}.",
-            action="error",
-        )
-    except Exception as exc:
-        logger.warning("Tether request failed: %s", exc)
-        return IntentResult(
-            reply="I couldn't reach the Tether server right now.",
-            action="error",
-        )
-    finally:
-        if own_client:
-            await client.aclose()
-
-
-async def _dispatch_job(
-    client: httpx.AsyncClient,
-    base: str,
-    headers: dict[str, str],
-    runner: str,
-    prompt: str,
-    memory_client: httpx.AsyncClient | None = None,
-) -> IntentResult:
-    name = _short_job_name(prompt, runner)
-    full_prompt = prompt
-    memories = await _fetch_relevant_memories(prompt, limit=3, memory_client=memory_client)
-    if memories:
-        context_lines = "\n".join(f"- {m}" for m in memories)
-        full_prompt = f"{prompt}\n\nRelevant memories:\n{context_lines}"
-    payload = {
-        "name": name,
-        "runner": runner,
-        "prompt": full_prompt,
-    }
-    resp = await client.post(f"{base}/v1/jobs", headers=headers, json=payload)
-    resp.raise_for_status()
-    job = resp.json() if resp.content else {}
-    job_id = str(job.get("id")) if isinstance(job, dict) and job.get("id") else None
-    job_name = str(job.get("name") or name) if isinstance(job, dict) else name
-    return IntentResult(
-        reply=f"On it. Handing that to {runner} now.",
-        action="dispatch",
-        job_id=job_id,
-        job_name=job_name,
-        runner=runner,
+    """Route a spoken or typed turn through the long-running JarvisOrchestrator."""
+    brain_enabled = (client is None) if use_brain is None else use_brain
+    active_backends = backends
+    if brain_enabled and active_backends is None:
+        active_backends = await pick_gpu_backends()
+    return await orchestrator.handle_turn(
+        text,
+        client=client,
+        memory_client=memory_client,
+        backends=active_backends,
+        use_brain=brain_enabled,
     )
 
 
@@ -833,7 +484,22 @@ async def voice_health() -> dict[str, Any]:
         "ok": True,
         "default_voice": default_voice(),
         "gpu_backends": backends,
+        "brain_mode": orchestrator.brain_mode(backends=backends),
     }
+
+
+@app.get("/voice/session/history")
+async def voice_session_history() -> dict[str, Any]:
+    return {
+        "messages": orchestrator.history(),
+        "session_file": str(orchestrator.session.session_file),
+    }
+
+
+@app.post("/voice/session/reset")
+async def voice_session_reset() -> dict[str, Any]:
+    orchestrator.reset()
+    return {"ok": True, "messages": []}
 
 
 @app.get("/voice/backends")
@@ -988,6 +654,7 @@ async def voice_session(ws: WebSocket) -> None:
                         )
                     else:
                         msg = "Canceled that run."
+                    orchestrator.record_proactive_event(msg)
                     try:
                         await speak_reply(msg, proactive=True)
                     except Exception:
@@ -999,9 +666,9 @@ async def voice_session(ws: WebSocket) -> None:
             voice_name = str(config["voice"])
             resp_fmt = str(config["response_format"])
 
-            # Stage 1: Instant initial acknowledgement -> Thinking state (skip for instant smalltalk)
+            # Stage 1: Instant initial acknowledgement -> Thinking state (skip for fast smalltalk)
             should_warm_ack = False
-            if _match_smalltalk(user_text.strip()) is None:
+            if not is_fast_smalltalk(user_text):
                 ack_phrase = _pick_ack_phrase(user_text)
                 cached = _ACK_CACHE.get((voice_name, resp_fmt, ack_phrase))
                 await safe_send_json({"type": "ack", "text": ack_phrase})
@@ -1055,7 +722,8 @@ async def voice_session(ws: WebSocket) -> None:
                 {"type": "transcript", "text": transcript, "backend": backend}
             )
             if not transcript:
-                await speak_reply("I didn't hear anything. Tap the orb to try again.")
+                await safe_send_json({"type": "silence"})
+                await safe_send_json({"type": "turn_done"})
                 return
             await handle_text_turn(transcript)
         except asyncio.CancelledError:

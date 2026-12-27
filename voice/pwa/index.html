@@ -13,12 +13,14 @@
     :root {
       --bg: #07090d;
       --surface: rgba(255, 255, 255, 0.05);
+      --surface-hover: rgba(255, 255, 255, 0.09);
       --border: rgba(255, 255, 255, 0.09);
       --text: #eef2f6;
       --muted: #8b95a5;
-      --orb-a: #14b8a6;
-      --orb-b: #0ea5e9;
-      --orb-glow: rgba(20, 184, 166, 0.38);
+      --orb-a: #2dd4bf;
+      --orb-b: #0284c7;
+      --orb-glow: rgba(20, 184, 166, 0.36);
+      --level: 0;
     }
 
     * {
@@ -77,6 +79,14 @@
       letter-spacing: 0.02em;
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
+      white-space: nowrap;
+      max-width: 100%;
+    }
+
+    .pill-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .dot {
@@ -85,11 +95,18 @@
       border-radius: 50%;
       background: #64748b;
       flex-shrink: 0;
+      transition: background 0.3s ease, box-shadow 0.3s ease;
     }
 
     .dot.ok {
       background: #22c55e;
-      box-shadow: 0 0 8px rgba(34, 197, 94, 0.75);
+      box-shadow: 0 0 8px rgba(34, 197, 94, 0.78);
+    }
+
+    .dot.live {
+      background: #22c55e;
+      box-shadow: 0 0 10px rgba(34, 197, 94, 0.9);
+      animation: dotPulse 2s ease-in-out infinite;
     }
 
     .dot.warn {
@@ -97,10 +114,25 @@
       box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
     }
 
+    .dot.muted {
+      background: #94a3b8;
+      box-shadow: none;
+    }
+
+    @keyframes dotPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(0.85); }
+    }
+
     .voice-btn {
       cursor: pointer;
       color: var(--text);
-      transition: background 0.2s ease, border-color 0.2s ease;
+      transition: background 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+      flex-shrink: 0;
+    }
+
+    .voice-btn:hover {
+      background: var(--surface-hover);
     }
 
     .voice-btn:active {
@@ -114,17 +146,18 @@
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 28px;
+      gap: 26px;
       min-height: 0;
     }
 
     .orb-wrap {
       position: relative;
-      width: 224px;
-      height: 224px;
+      width: 228px;
+      height: 228px;
       display: flex;
       align-items: center;
       justify-content: center;
+      --level: 0;
     }
 
     .orb-halo,
@@ -133,20 +166,23 @@
       inset: 0;
       border-radius: 50%;
       pointer-events: none;
-      transition: all 0.45s ease;
     }
 
     .orb-halo {
       background: radial-gradient(circle, var(--orb-glow) 0%, transparent 70%);
       filter: blur(18px);
-      transform: scale(1.22);
-      animation: breathe 4.2s ease-in-out infinite;
+      transform: scale(calc(1.16 + var(--level) * 0.3));
+      opacity: calc(0.68 + var(--level) * 0.32);
+      transition: background 0.45s ease;
+      will-change: transform, opacity;
     }
 
     .orb-ring {
       inset: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      animation: ringPulse 4.2s ease-in-out infinite;
+      border: 1px solid rgba(255, 255, 255, calc(0.13 + var(--level) * 0.35));
+      transform: scale(calc(0.98 + var(--level) * 0.22));
+      transition: border-color 0.35s ease;
+      will-change: transform;
     }
 
     .orb {
@@ -161,10 +197,11 @@
         radial-gradient(circle at 34% 30%, rgba(255, 255, 255, 0.55) 0%, transparent 36%),
         radial-gradient(circle at 50% 52%, var(--orb-a) 0%, var(--orb-b) 62%, #06131c 100%);
       box-shadow:
-        0 0 42px var(--orb-glow),
+        0 0 calc(38px + var(--level) * 30px) var(--orb-glow),
         inset 0 0 28px rgba(255, 255, 255, 0.22);
-      transition: transform 0.22s ease, box-shadow 0.4s ease;
-      animation: orbFloat 4.2s ease-in-out infinite;
+      transform: scale(calc(1 + var(--level) * 0.13));
+      transition: box-shadow 0.35s ease, filter 0.35s ease;
+      will-change: transform;
     }
 
     .orb:active {
@@ -172,25 +209,42 @@
     }
 
     /* Orb states */
-    body[data-state="idle"] {
+    body[data-state="standby"] {
       --orb-a: #2dd4bf;
       --orb-b: #0284c7;
-      --orb-glow: rgba(20, 184, 166, 0.36);
+      --orb-glow: rgba(20, 184, 166, 0.34);
+    }
+
+    body[data-state="standby"] .orb {
+      animation: orbFloat 4.2s ease-in-out infinite;
+    }
+
+    body[data-state="standby"] .orb-halo {
+      animation: breathe 4.2s ease-in-out infinite;
+    }
+
+    body[data-state="standby"] .orb-ring {
+      animation: ringPulse 4.2s ease-in-out infinite;
     }
 
     body[data-state="listening"] {
-      --orb-a: #fb7185;
-      --orb-b: #e11d48;
-      --orb-glow: rgba(244, 63, 94, 0.54);
-    }
-
-    body[data-state="listening"] .orb {
-      animation: listenPulse 1.15s ease-in-out infinite;
+      --orb-a: #34d399;
+      --orb-b: #0d9488;
+      --orb-glow: rgba(16, 185, 129, 0.44);
     }
 
     body[data-state="listening"] .orb-ring {
-      border-color: rgba(251, 113, 133, 0.55);
-      animation: listenRing 1.15s ease-out infinite;
+      border-color: rgba(52, 211, 153, calc(0.24 + var(--level) * 0.45));
+    }
+
+    body[data-state="hearing"] {
+      --orb-a: #fb7185;
+      --orb-b: #e11d48;
+      --orb-glow: rgba(244, 63, 94, 0.58);
+    }
+
+    body[data-state="hearing"] .orb-ring {
+      border-color: rgba(251, 113, 133, calc(0.38 + var(--level) * 0.55));
     }
 
     body[data-state="thinking"] {
@@ -200,7 +254,7 @@
     }
 
     body[data-state="thinking"] .orb {
-      animation: thinkSpin 1.8s ease-in-out infinite;
+      animation: thinkSpin 1.6s ease-in-out infinite;
     }
 
     body[data-state="speaking"] {
@@ -209,18 +263,28 @@
       --orb-glow: rgba(34, 211, 238, 0.58);
     }
 
-    body[data-state="speaking"] .orb {
-      animation: speakPulse 0.85s ease-in-out infinite;
+    body[data-state="speaking"] .orb-ring {
+      border-color: rgba(103, 232, 249, calc(0.32 + var(--level) * 0.55));
+    }
+
+    body[data-state="muted"] {
+      --orb-a: #64748b;
+      --orb-b: #1e293b;
+      --orb-glow: rgba(100, 116, 139, 0.24);
+    }
+
+    body[data-state="muted"] .orb {
+      filter: saturate(0.45) brightness(0.84);
     }
 
     @keyframes breathe {
-      0%, 100% { transform: scale(1.16); opacity: 0.72; }
-      50% { transform: scale(1.3); opacity: 1; }
+      0%, 100% { transform: scale(1.14); opacity: 0.68; }
+      50% { transform: scale(1.28); opacity: 0.96; }
     }
 
     @keyframes orbFloat {
       0%, 100% { transform: scale(1); }
-      50% { transform: scale(1.035); }
+      50% { transform: scale(1.032); }
     }
 
     @keyframes ringPulse {
@@ -228,30 +292,15 @@
       50% { transform: scale(1.06); opacity: 0.85; }
     }
 
-    @keyframes listenPulse {
-      0%, 100% { transform: scale(1); }
-      50% { transform: scale(1.08); }
-    }
-
-    @keyframes listenRing {
-      0% { transform: scale(0.96); opacity: 0.85; }
-      100% { transform: scale(1.28); opacity: 0; }
-    }
-
     @keyframes thinkSpin {
       0%, 100% { transform: scale(0.97); filter: brightness(0.95); }
-      50% { transform: scale(1.04); filter: brightness(1.14); }
-    }
-
-    @keyframes speakPulse {
-      0%, 100% { transform: scale(1.01); }
-      50% { transform: scale(1.07); }
+      50% { transform: scale(1.045); filter: brightness(1.14); }
     }
 
     /* Captions */
     .captions {
       width: 100%;
-      min-height: 112px;
+      min-height: 110px;
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -262,9 +311,27 @@
 
     .state-label {
       font-size: 12px;
-      letter-spacing: 0.12em;
+      font-weight: 600;
+      letter-spacing: 0.14em;
       text-transform: uppercase;
       color: var(--muted);
+      transition: color 0.25s ease;
+    }
+
+    body[data-state="listening"] .state-label {
+      color: #6ee7b7;
+    }
+
+    body[data-state="hearing"] .state-label {
+      color: #fda4af;
+    }
+
+    body[data-state="thinking"] .state-label {
+      color: #fde68a;
+    }
+
+    body[data-state="speaking"] .state-label {
+      color: #67e8f9;
     }
 
     .transcript {
@@ -285,6 +352,76 @@
       max-height: 120px;
       overflow-y: auto;
       user-select: text;
+    }
+
+    /* Bottom controls */
+    .bottom-area {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      width: 100%;
+    }
+
+    .live-controls {
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .live-controls.visible {
+      display: flex;
+    }
+
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+
+    .live-pill button {
+      border: none;
+      border-radius: 999px;
+      padding: 7px 14px;
+      background: transparent;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      transition: background 0.2s ease, color 0.2s ease, transform 0.12s ease;
+    }
+
+    .live-pill button:hover {
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .live-pill button:active {
+      transform: scale(0.96);
+    }
+
+    .live-pill button.active-mute {
+      background: rgba(245, 158, 11, 0.22);
+      color: #fde68a;
+    }
+
+    .live-pill button.end-btn {
+      color: #fda4af;
+    }
+
+    .live-pill button.end-btn:hover {
+      background: rgba(244, 63, 94, 0.16);
+    }
+
+    .pill-divider {
+      width: 1px;
+      height: 14px;
+      background: var(--border);
     }
 
     /* Discrete text fallback */
@@ -330,12 +467,12 @@
     }
   </style>
 </head>
-<body data-state="idle">
+<body data-state="standby">
   <main class="app">
     <header class="topbar">
-      <div class="pill" id="gpuPill" title="Active GPU voice worker">
+      <div class="pill" id="gpuPill" title="Active voice worker status">
         <span class="dot" id="gpuDot"></span>
-        <span id="gpuLabel">Connecting…</span>
+        <span class="pill-text" id="gpuLabel">Connecting…</span>
       </div>
       <button class="pill voice-btn" id="voiceBtn" type="button" title="Switch voice">
         am_adam
@@ -343,28 +480,38 @@
     </header>
 
     <section class="stage">
-      <div class="orb-wrap">
+      <div class="orb-wrap" id="orbWrap">
         <div class="orb-halo"></div>
         <div class="orb-ring"></div>
-        <button class="orb" id="orbBtn" type="button" aria-label="Talk to Jarvis"></button>
+        <button class="orb" id="orbBtn" type="button" aria-label="Go live with Jarvis"></button>
       </div>
 
       <div class="captions">
-        <div class="state-label" id="stateLabel">Tap to speak</div>
+        <div class="state-label" id="stateLabel">TAP TO GO LIVE</div>
         <div class="transcript" id="transcript"></div>
         <div class="reply" id="reply"></div>
       </div>
     </section>
 
-    <form class="composer" id="textForm" autocomplete="off">
-      <input
-        id="textInput"
-        type="text"
-        placeholder="Or type a command…"
-        enterkeyhint="send"
-      />
-      <button type="submit">Send</button>
-    </form>
+    <div class="bottom-area">
+      <div class="live-controls" id="liveControls">
+        <div class="live-pill">
+          <button type="button" id="muteBtn">Mute</button>
+          <span class="pill-divider" aria-hidden="true"></span>
+          <button type="button" id="endLiveBtn" class="end-btn">End Live</button>
+        </div>
+      </div>
+
+      <form class="composer" id="textForm" autocomplete="off">
+        <input
+          id="textInput"
+          type="text"
+          placeholder="Or type a command…"
+          enterkeyhint="send"
+        />
+        <button type="submit">Send</button>
+      </form>
+    </div>
   </main>
 
   <script>
@@ -374,6 +521,7 @@
       if (!VOICES.includes(currentVoice)) currentVoice = VOICES[0];
 
       const body = document.body;
+      const orbWrap = document.getElementById("orbWrap");
       const orbBtn = document.getElementById("orbBtn");
       const stateLabel = document.getElementById("stateLabel");
       const transcriptEl = document.getElementById("transcript");
@@ -381,38 +529,159 @@
       const gpuDot = document.getElementById("gpuDot");
       const gpuLabel = document.getElementById("gpuLabel");
       const voiceBtn = document.getElementById("voiceBtn");
+      const liveControls = document.getElementById("liveControls");
+      const muteBtn = document.getElementById("muteBtn");
+      const endLiveBtn = document.getElementById("endLiveBtn");
       const textForm = document.getElementById("textForm");
       const textInput = document.getElementById("textInput");
 
       voiceBtn.textContent = currentVoice;
 
-      let state = "idle"; // idle | listening | thinking | speaking
-      let ws = null;
-      let wsRetryMs = 800;
+      // App & Live session state
+      // standby | listening | hearing | thinking | speaking | muted
+      let state = "standby";
+      let liveMode = false;
+      let muted = false;
 
-      // MediaRecorder
+      // Connection / GPU status state
+      let ws = null;
+      let wsConnected = false;
+      let wsRetryMs = 800;
+      let gpuName = "";
+      let gpuOnline = false;
+      let statusNote = "Connecting…";
+
+      // WebAudio & Mic VAD state
+      let audioCtx = null;
       let mediaStream = null;
-      let mediaRecorder = null;
-      let recordChunks = [];
+      let micSource = null;
+      let micAnalyser = null;
+      let micFloatBuf = null;
+      let micByteBuf = null;
+      let playAnalyser = null;
+      let playFloatBuf = null;
+
+      // VAD tuning constants
+      const MIN_SPEECH_RMS = 0.018;
+      const SPEECH_FLOOR_MULT = 2.6;
+      const CONFIRM_VOICED_MS = 120;
+      const MIN_SEND_VOICED_MS = 220;
+      const FALSE_TRIGGER_SILENCE_MS = 320;
+      const ENDPOINT_SILENCE_MS = 700;
+      const MAX_UTTERANCE_MS = 25000;
+      const MIN_BARGE_RMS = 0.045;
+      const BARGE_FLOOR_MULT = 4.2;
+      const BARGE_CONFIRM_MS = 180;
+
+      // Live VAD runtime state
+      let rafId = 0;
+      let lastFrameMs = 0;
+      let noiseFloor = 0.008;
+      let displayLevel = 0;
+      let bargeVoiceMs = 0;
+
+      // Utterance capture state
+      let activeRecorder = null;
+      let isCapturing = false;
+      let speechConfirmed = false;
+      let captureStartMs = 0;
+      let voicedMs = 0;
+      let continuousVoiceMs = 0;
+      let lastVoicedMs = 0;
+      let discardCapture = false;
 
       // Seamless WebAudio playback queue
-      let audioCtx = null;
       let audioQueue = [];
       let isPlaying = false;
       let currentSource = null;
+      let usingWebAudioPlayback = false;
       let turnDoneReceived = false;
 
-      const STATE_HINTS = {
-        idle: "Tap to speak",
-        listening: "Listening… tap to send",
-        thinking: "Thinking…",
-        speaking: "Speaking… tap to interrupt",
+      const STATE_LABELS = {
+        standby: "TAP TO GO LIVE",
+        listening: "LIVE · LISTENING",
+        hearing: "HEARING YOU...",
+        thinking: "THINKING",
+        speaking: "SPEAKING",
+        muted: "MUTED",
+      };
+
+      const ORB_ARIA = {
+        standby: "Tap once to go live with Jarvis",
+        listening: "Jarvis is listening live",
+        hearing: "Hearing you speak, tap to send now",
+        thinking: "Jarvis is thinking, tap to interrupt",
+        speaking: "Jarvis is speaking, tap to interrupt",
+        muted: "Microphone muted, tap to unmute",
       };
 
       function setState(next) {
         state = next;
         body.dataset.state = next;
-        stateLabel.textContent = STATE_HINTS[next] || "";
+        stateLabel.textContent = STATE_LABELS[next] || "";
+        orbBtn.setAttribute("aria-label", ORB_ARIA[next] || "Jarvis");
+        if (next !== "speaking") {
+          bargeVoiceMs = 0;
+        }
+        renderStatusPill();
+      }
+
+      function returnToIdleState() {
+        if (!liveMode) {
+          setState("standby");
+        } else if (muted) {
+          setState("muted");
+        } else {
+          setState("listening");
+        }
+      }
+
+      function renderStatusPill() {
+        if (!wsConnected) {
+          gpuDot.className = "dot warn";
+          gpuLabel.textContent = statusNote || "Reconnecting…";
+          return;
+        }
+        if (liveMode) {
+          if (muted) {
+            gpuDot.className = "dot muted";
+            gpuLabel.textContent = gpuOnline && gpuName
+              ? `Muted · ${gpuName}`
+              : "Muted";
+          } else if (gpuOnline && gpuName) {
+            gpuDot.className = "dot live";
+            gpuLabel.textContent = `Live · ${gpuName}`;
+          } else {
+            gpuDot.className = "dot warn";
+            gpuLabel.textContent = "Live · No GPU";
+          }
+          return;
+        }
+        if (gpuOnline && gpuName) {
+          gpuDot.className = "dot ok";
+          gpuLabel.textContent = `GPU: ${gpuName}`;
+        } else {
+          gpuDot.className = "dot warn";
+          gpuLabel.textContent = statusNote || "No GPU online";
+        }
+      }
+
+      function setGpuStatus(label, ok) {
+        gpuOnline = Boolean(ok);
+        if (ok) {
+          gpuName = label || "Online";
+          statusNote = "";
+        } else {
+          gpuName = "";
+          statusNote = label || "No GPU online";
+        }
+        renderStatusPill();
+      }
+
+      function updateLiveControlsUI() {
+        liveControls.classList.toggle("visible", liveMode);
+        muteBtn.textContent = muted ? "Unmute" : "Mute";
+        muteBtn.classList.toggle("active-mute", muted);
       }
 
       function ensureAudioContext() {
@@ -424,12 +693,20 @@
         if (audioCtx.state === "suspended") {
           audioCtx.resume().catch(() => {});
         }
+        if (!playAnalyser && audioCtx) {
+          playAnalyser = audioCtx.createAnalyser();
+          playAnalyser.fftSize = 256;
+          playAnalyser.smoothingTimeConstant = 0.65;
+          playAnalyser.connect(audioCtx.destination);
+          playFloatBuf = new Float32Array(playAnalyser.fftSize);
+        }
         return audioCtx;
       }
 
       function stopAllAudio() {
         audioQueue = [];
         isPlaying = false;
+        usingWebAudioPlayback = false;
         turnDoneReceived = false;
         if (currentSource) {
           try {
@@ -449,13 +726,13 @@
         if (isPlaying) return;
         if (audioQueue.length === 0) {
           if (turnDoneReceived && state === "speaking") {
-            setState("idle");
+            returnToIdleState();
           }
           return;
         }
 
         isPlaying = true;
-        if (state !== "listening") setState("speaking");
+        if (state !== "hearing") setState("speaking");
         const arrayBuf = audioQueue.shift();
 
         try {
@@ -464,11 +741,13 @@
             const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
             const src = ctx.createBufferSource();
             src.buffer = decoded;
-            src.connect(ctx.destination);
+            src.connect(playAnalyser || ctx.destination);
             currentSource = src;
+            usingWebAudioPlayback = true;
             src.onended = () => {
               currentSource = null;
               isPlaying = false;
+              usingWebAudioPlayback = false;
               playNextChunk();
             };
             src.start(0);
@@ -483,6 +762,7 @@
           const blob = new Blob([arrayBuf], { type: "audio/mpeg" });
           const url = URL.createObjectURL(blob);
           const audio = new Audio(url);
+          usingWebAudioPlayback = false;
           currentSource = {
             stop() {
               audio.pause();
@@ -506,32 +786,34 @@
           console.warn("Audio playback failed:", err);
           currentSource = null;
           isPlaying = false;
+          usingWebAudioPlayback = false;
           playNextChunk();
         }
       }
 
       function speakBrowserFallback(text) {
         if (!("speechSynthesis" in window) || !text) {
-          setState("idle");
+          returnToIdleState();
           return;
         }
         try {
           window.speechSynthesis.cancel();
           const u = new SpeechSynthesisUtterance(text);
           u.rate = 1.05;
+          usingWebAudioPlayback = false;
           u.onstart = () => {
-            if (state !== "listening") setState("speaking");
+            if (state !== "hearing") setState("speaking");
           };
           u.onend = () => {
-            if (state === "speaking") setState("idle");
+            if (state === "speaking") returnToIdleState();
           };
           u.onerror = () => {
-            if (state === "speaking") setState("idle");
+            if (state === "speaking") returnToIdleState();
           };
-          setState("speaking");
+          if (state !== "hearing") setState("speaking");
           window.speechSynthesis.speak(u);
         } catch (_) {
-          setState("idle");
+          returnToIdleState();
         }
       }
 
@@ -548,9 +830,11 @@
         ws.binaryType = "arraybuffer";
 
         ws.onopen = () => {
+          wsConnected = true;
           wsRetryMs = 800;
           sendJson({ type: "config", voice: currentVoice });
           refreshHealth();
+          renderStatusPill();
         };
 
         ws.onmessage = (ev) => {
@@ -572,7 +856,7 @@
           } else if (msg.type === "ack") {
             replyEl.textContent = msg.text || "";
           } else if (msg.type === "phase") {
-            if (msg.phase === "thinking" && state !== "listening") {
+            if (msg.phase === "thinking" && state !== "hearing") {
               setState("thinking");
             }
           } else if (msg.type === "reply_text") {
@@ -582,31 +866,35 @@
               setGpuStatus("No GPU online", false);
               speakBrowserFallback(msg.text || "");
             }
+          } else if (msg.type === "silence") {
+            // Quietly stay in listening state without error or dropping live mode
+            turnDoneReceived = true;
+            if (!isPlaying && audioQueue.length === 0 && state !== "hearing") {
+              returnToIdleState();
+            }
           } else if (msg.type === "turn_done") {
             turnDoneReceived = true;
-            if (!isPlaying && audioQueue.length === 0 && state !== "listening") {
+            if (!isPlaying && audioQueue.length === 0 && state !== "hearing") {
               if (!("speechSynthesis" in window && window.speechSynthesis.speaking)) {
-                setState("idle");
+                returnToIdleState();
               }
             }
           } else if (msg.type === "error") {
             replyEl.textContent = msg.message || "Something went wrong.";
             if (msg.no_gpu) setGpuStatus("No GPU online", false);
-            if (state !== "listening") setState("idle");
+            if (!isPlaying && audioQueue.length === 0 && state !== "hearing") {
+              returnToIdleState();
+            }
           }
         };
 
         ws.onclose = () => {
-          gpuDot.className = "dot warn";
-          gpuLabel.textContent = "Reconnecting…";
+          wsConnected = false;
+          statusNote = "Reconnecting…";
+          renderStatusPill();
           setTimeout(connectWs, wsRetryMs);
           wsRetryMs = Math.min(wsRetryMs * 1.6, 8000);
         };
-      }
-
-      function setGpuStatus(label, ok) {
-        gpuDot.className = ok ? "dot ok" : "dot warn";
-        gpuLabel.textContent = ok ? `GPU: ${label}` : label;
       }
 
       async function refreshHealth() {
@@ -641,9 +929,261 @@
         return "";
       }
 
-      async function startListening() {
-        ensureAudioContext();
+      function readAnalyserRms(analyser, floatBuf, byteBuf) {
+        if (!analyser) return 0;
+        let sumSq = 0;
+        if (typeof analyser.getFloatTimeDomainData === "function" && floatBuf) {
+          analyser.getFloatTimeDomainData(floatBuf);
+          for (let i = 0; i < floatBuf.length; i++) {
+            const v = floatBuf[i];
+            sumSq += v * v;
+          }
+          return Math.sqrt(sumSq / floatBuf.length);
+        }
+        if (byteBuf) {
+          analyser.getByteTimeDomainData(byteBuf);
+          for (let i = 0; i < byteBuf.length; i++) {
+            const v = (byteBuf[i] - 128) / 128;
+            sumSq += v * v;
+          }
+          return Math.sqrt(sumSq / byteBuf.length);
+        }
+        return 0;
+      }
+
+      function beginCapture(now, preConfirmed) {
+        if (!mediaStream || isCapturing) return;
+        if (typeof MediaRecorder === "undefined") return;
+
+        const localChunks = [];
+        const mimeType = pickMimeType();
+        let recorder;
+        try {
+          recorder = mimeType
+            ? new MediaRecorder(mediaStream, { mimeType })
+            : new MediaRecorder(mediaStream);
+        } catch (err) {
+          console.warn("MediaRecorder init failed:", err);
+          return;
+        }
+
+        activeRecorder = recorder;
+        isCapturing = true;
+        speechConfirmed = Boolean(preConfirmed);
+        captureStartMs = now;
+        voicedMs = preConfirmed ? BARGE_CONFIRM_MS : 0;
+        continuousVoiceMs = preConfirmed ? BARGE_CONFIRM_MS : 0;
+        lastVoicedMs = now;
+        discardCapture = false;
+
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            localChunks.push(ev.data);
+          }
+        };
+
+        recorder.onstop = async () => {
+          const shouldDiscard = discardCapture;
+          if (activeRecorder === recorder) {
+            activeRecorder = null;
+          }
+          if (shouldDiscard) {
+            if (state === "hearing") {
+              returnToIdleState();
+            }
+            return;
+          }
+
+          const blob = new Blob(localChunks, {
+            type: recorder.mimeType || mimeType || "audio/webm",
+          });
+          if (blob.size < 200) {
+            if (state === "hearing" || state === "thinking") {
+              returnToIdleState();
+            }
+            return;
+          }
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            turnDoneReceived = false;
+            setState("thinking");
+            try {
+              const buf = await blob.arrayBuffer();
+              ws.send(buf);
+            } catch (err) {
+              console.warn("Failed sending audio:", err);
+              returnToIdleState();
+            }
+          } else {
+            replyEl.textContent = "Reconnecting to voice gateway…";
+            returnToIdleState();
+          }
+        };
+
+        try {
+          recorder.start();
+        } catch (err) {
+          console.warn("MediaRecorder start failed:", err);
+          activeRecorder = null;
+          isCapturing = false;
+          speechConfirmed = false;
+        }
+      }
+
+      function finishCapture(shouldDiscard) {
+        if (!isCapturing) return;
+        const recorder = activeRecorder;
+        isCapturing = false;
+        speechConfirmed = false;
+        discardCapture = Boolean(shouldDiscard);
+
+        if (!shouldDiscard) {
+          setState("thinking");
+        } else if (state === "hearing") {
+          returnToIdleState();
+        }
+
+        if (recorder && recorder.state === "recording") {
+          try {
+            recorder.stop();
+          } catch (_) {
+            activeRecorder = null;
+          }
+        } else {
+          activeRecorder = null;
+        }
+      }
+
+      function setOrbLevel(level) {
+        const clamped = Math.max(0, Math.min(1, level));
+        displayLevel += (clamped - displayLevel) * 0.24;
+        orbWrap.style.setProperty("--level", displayLevel.toFixed(3));
+      }
+
+      function vadLoop(now) {
+        if (!liveMode) {
+          rafId = 0;
+          orbWrap.style.setProperty("--level", "0");
+          return;
+        }
+        rafId = requestAnimationFrame(vadLoop);
+
+        const dt = lastFrameMs ? Math.min(Math.max(now - lastFrameMs, 0), 100) : 16;
+        lastFrameMs = now;
+
+        if (audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
+
+        const micRms = (!muted && micAnalyser)
+          ? readAnalyserRms(micAnalyser, micFloatBuf, micByteBuf)
+          : 0;
+
+        // 1. Update orb visual reactivity smoothly
+        let targetLevel = 0;
+        if (state === "listening") {
+          const breathe = 0.06 + 0.05 * Math.sin(now * 0.0024);
+          const voiceLift = Math.min(0.85, Math.max(0, (micRms - noiseFloor) * 8.5));
+          targetLevel = Math.min(1, breathe + voiceLift);
+        } else if (state === "hearing") {
+          targetLevel = Math.min(1, 0.16 + micRms * 10.5);
+        } else if (state === "speaking") {
+          if (usingWebAudioPlayback && playAnalyser) {
+            const playRms = readAnalyserRms(playAnalyser, playFloatBuf, null);
+            targetLevel = Math.min(1, 0.14 + playRms * 5.2);
+          } else {
+            // Smooth organic pulse for fallback HTMLAudioElement / SpeechSynthesis
+            targetLevel = 0.28 + 0.22 * Math.sin(now * 0.011) + 0.12 * Math.sin(now * 0.019);
+          }
+        } else {
+          targetLevel = 0;
+        }
+        setOrbLevel(targetLevel);
+
+        if (muted || !micAnalyser) {
+          return;
+        }
+
+        // 2. Thresholds
+        const speechThresh = Math.max(MIN_SPEECH_RMS, noiseFloor * SPEECH_FLOOR_MULT);
+        const silenceThresh = Math.max(0.013, speechThresh * 0.78);
+        const bargeThresh = Math.max(MIN_BARGE_RMS, noiseFloor * BARGE_FLOOR_MULT);
+
+        // 3. Slow-adapting ambient noise floor (only when idle-listening & below speech)
+        if (state === "listening" && !isCapturing && micRms < speechThresh) {
+          noiseFloor = Math.min(0.04, Math.max(0.002, noiseFloor * 0.985 + micRms * 0.015));
+        }
+
+        // 4. Hands-free barge-in while Jarvis is speaking
+        if (state === "speaking") {
+          if (micRms >= bargeThresh) {
+            bargeVoiceMs += dt;
+            if (bargeVoiceMs >= BARGE_CONFIRM_MS) {
+              bargeVoiceMs = 0;
+              stopAllAudio();
+              sendJson({ type: "barge_in" });
+              setState("hearing");
+              beginCapture(now, true);
+            }
+          } else {
+            bargeVoiceMs = Math.max(0, bargeVoiceMs - dt * 2);
+          }
+          return;
+        }
+
+        // 5. Speech start & auto-endpointing when listening / hearing
+        if (state === "listening" || state === "hearing") {
+          if (!isCapturing) {
+            if (micRms >= speechThresh) {
+              // Start immediately on first threshold frame so first syllable is never clipped
+              beginCapture(now, false);
+              voicedMs = dt;
+              continuousVoiceMs = dt;
+              lastVoicedMs = now;
+            }
+          } else {
+            if (micRms >= speechThresh) {
+              voicedMs += dt;
+              continuousVoiceMs += dt;
+              lastVoicedMs = now;
+              if (!speechConfirmed && (continuousVoiceMs >= CONFIRM_VOICED_MS || voicedMs >= 160)) {
+                speechConfirmed = true;
+                setState("hearing");
+              }
+            } else if (micRms >= silenceThresh) {
+              lastVoicedMs = now;
+              continuousVoiceMs = 0;
+            } else {
+              continuousVoiceMs = 0;
+            }
+
+            const silenceDuration = now - lastVoicedMs;
+            const totalDuration = now - captureStartMs;
+
+            if (!speechConfirmed && silenceDuration >= FALSE_TRIGGER_SILENCE_MS) {
+              // Brief click/noise that never sustained speech — discard silently
+              finishCapture(true);
+            } else if (
+              speechConfirmed &&
+              (silenceDuration >= ENDPOINT_SILENCE_MS || totalDuration >= MAX_UTTERANCE_MS)
+            ) {
+              if (voicedMs >= MIN_SEND_VOICED_MS) {
+                finishCapture(false);
+              } else {
+                finishCapture(true);
+              }
+            }
+          }
+        }
+      }
+
+      async function enterLiveMode() {
+        const ctx = ensureAudioContext();
         stopAllAudio();
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          replyEl.textContent = "Microphone API unavailable in this browser. You can type below.";
+          return;
+        }
 
         try {
           if (!mediaStream) {
@@ -656,67 +1196,130 @@
             });
           }
 
-          recordChunks = [];
-          const mimeType = pickMimeType();
-          mediaRecorder = mimeType
-            ? new MediaRecorder(mediaStream, { mimeType })
-            : new MediaRecorder(mediaStream);
+          // Handle OS/headset mic interruption cleanly
+          mediaStream.getAudioTracks().forEach((track) => {
+            track.enabled = true;
+            track.onended = () => {
+              if (liveMode) {
+                exitLiveMode("Microphone disconnected. Tap the orb to go live again.");
+              }
+            };
+          });
 
-          mediaRecorder.ondataavailable = (ev) => {
-            if (ev.data && ev.data.size > 0) {
-              recordChunks.push(ev.data);
+          if (ctx) {
+            if (micSource) {
+              try { micSource.disconnect(); } catch (_) {}
             }
-          };
+            micSource = ctx.createMediaStreamSource(mediaStream);
+            micAnalyser = ctx.createAnalyser();
+            micAnalyser.fftSize = 1024;
+            micAnalyser.smoothingTimeConstant = 0.25;
+            micSource.connect(micAnalyser);
+            micFloatBuf = new Float32Array(micAnalyser.fftSize);
+            micByteBuf = new Uint8Array(micAnalyser.fftSize);
+          }
 
-          mediaRecorder.onstop = async () => {
-            const blob = new Blob(recordChunks, {
-              type: mediaRecorder.mimeType || "audio/webm",
-            });
-            recordChunks = [];
-            if (blob.size < 200) {
-              setState("idle");
-              return;
-            }
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              turnDoneReceived = false;
-              setState("thinking");
-              const buf = await blob.arrayBuffer();
-              ws.send(buf);
-            } else {
-              replyEl.textContent = "Not connected to voice gateway.";
-              setState("idle");
-            }
-          };
-
-          mediaRecorder.start();
+          liveMode = true;
+          muted = false;
+          noiseFloor = 0.008;
+          bargeVoiceMs = 0;
+          lastFrameMs = 0;
+          updateLiveControlsUI();
           setState("listening");
+
+          if (!rafId) {
+            rafId = requestAnimationFrame(vadLoop);
+          }
         } catch (err) {
           console.error("Mic error:", err);
           replyEl.textContent = "Microphone access denied. You can type below instead.";
-          setState("idle");
+          liveMode = false;
+          muted = false;
+          updateLiveControlsUI();
+          setState("standby");
         }
       }
 
-      function stopListening() {
-        if (mediaRecorder && mediaRecorder.state === "recording") {
-          mediaRecorder.stop();
+      function setMuted(nextMuted) {
+        if (!liveMode) return;
+        muted = Boolean(nextMuted);
+        if (muted) {
+          finishCapture(true);
+          bargeVoiceMs = 0;
+        }
+        if (mediaStream) {
+          mediaStream.getAudioTracks().forEach((track) => {
+            track.enabled = !muted;
+          });
+        }
+        updateLiveControlsUI();
+        if (state === "listening" || state === "hearing" || state === "muted") {
+          setState(muted ? "muted" : "listening");
         } else {
-          setState("idle");
+          renderStatusPill();
+        }
+      }
+
+      function exitLiveMode(notice) {
+        finishCapture(true);
+        stopAllAudio();
+        liveMode = false;
+        muted = false;
+        bargeVoiceMs = 0;
+
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (micSource) {
+          try { micSource.disconnect(); } catch (_) {}
+          micSource = null;
+        }
+        micAnalyser = null;
+        if (mediaStream) {
+          mediaStream.getTracks().forEach((track) => {
+            track.onended = null;
+            track.stop();
+          });
+          mediaStream = null;
+        }
+
+        displayLevel = 0;
+        orbWrap.style.setProperty("--level", "0");
+        updateLiveControlsUI();
+        setState("standby");
+        if (notice) {
+          replyEl.textContent = notice;
         }
       }
 
       orbBtn.addEventListener("click", () => {
         ensureAudioContext();
-        if (state === "idle") {
-          startListening();
-        } else if (state === "listening") {
-          stopListening();
-        } else {
-          // Instant barge-in while speaking or thinking
+        if (!liveMode) {
+          enterLiveMode();
+        } else if (muted) {
+          setMuted(false);
+        } else if (state === "speaking" || state === "thinking") {
+          // Instant tap-to-barge-in backup
           stopAllAudio();
           sendJson({ type: "barge_in" });
-          startListening();
+          setState("listening");
+        } else if (state === "hearing" && isCapturing) {
+          // Allow tapping orb to finish & send current utterance immediately
+          finishCapture(voicedMs < 120);
         }
+      });
+
+      muteBtn.addEventListener("click", () => {
+        ensureAudioContext();
+        setMuted(!muted);
+      });
+
+      endLiveBtn.addEventListener("click", () => {
+        if (state === "speaking" || state === "thinking") {
+          sendJson({ type: "barge_in" });
+        }
+        exitLiveMode();
       });
 
       voiceBtn.addEventListener("click", () => {
@@ -732,6 +1335,7 @@
         const text = textInput.value.trim();
         if (!text) return;
         ensureAudioContext();
+        finishCapture(true);
         stopAllAudio();
         if (state === "speaking" || state === "thinking") {
           sendJson({ type: "barge_in" });
@@ -742,9 +1346,21 @@
         sendJson({ type: "text", text });
       });
 
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && liveMode && audioCtx && audioCtx.state === "suspended") {
+          audioCtx.resume().catch(() => {});
+        }
+      });
+
       connectWs();
       refreshHealth();
       setInterval(refreshHealth, 20000);
+      // Periodic lightweight WS keepalive so live sessions stay online continuously
+      setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          sendJson({ type: "config", voice: currentVoice });
+        }
+      }, 30000);
     })();
   </script>
 </body>

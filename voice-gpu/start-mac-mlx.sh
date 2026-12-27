@@ -22,12 +22,14 @@ else
 fi
 
 exec uv run \
+  --python 3.12 \
   --with fastapi \
   --with "uvicorn[standard]" \
   --with python-multipart \
+  --with httpx \
   --with numpy \
   --with mlx-whisper \
   --with mlx-audio \
-  --with misaki \
+  --with "misaki[en]" \
   --with phonemizer \
   uvicorn --app-dir "$SCRIPT_DIR" mlx_server:app --host 0.0.0.0 --port "$VOICE_PORT"
