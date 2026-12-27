@@ -1,0 +1,31 @@
+services:
+  speaches-rocm:
+    # AMD ROCm image for Radeon RX 7600 (RDNA 3 / gfx1102, 8 GB VRAM)
+    image: ghcr.io/speaches-ai/speaches:latest-cpu
+    container_name: tether-speaches-rocm
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ports:
+      - "8000:8000"
+    environment:
+      - HSA_OVERRIDE_GFX_VERSION=11.0.0
+      - ROCR_VISIBLE_DEVICES=0
+      - WHISPER__INFERENCE_DEVICE=auto
+      - WHISPER__TTL=-1
+      - ENABLE_UI=false
+      - PRELOAD_MODELS=["nvidia/parakeet-tdt-0.6b-v3","speaches-ai/Kokoro-82M-v1.0-ONNX"]
+    volumes:
+      - hf-cache:/home/ubuntu/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  hf-cache:

@@ -416,9 +416,11 @@ async fn spawn_local_voice_worker(
             .await
             .map(|s| s.success())
             .unwrap_or(false);
+        let has_rocm = std::path::Path::new("/dev/kfd").exists();
         let script = voice_dir.join("start-gpu-worker.sh");
-        if has_nvidia && script.is_file() {
-            tracing::info!(dir = %voice_dir.display(), port, "NVIDIA GPU detected: auto-starting Speaches voice worker");
+        if (has_nvidia || has_rocm) && script.is_file() {
+            let kind = if has_nvidia { "NVIDIA CUDA" } else { "AMD ROCm" };
+            tracing::info!(dir = %voice_dir.display(), port, kind, "GPU detected: auto-starting Speaches voice worker");
             tokio::process::Command::new("bash")
                 .arg(&script)
                 .arg("--no-agent")
