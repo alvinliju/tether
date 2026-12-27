@@ -49,6 +49,28 @@ in
       description = "Optional systemd EnvironmentFile containing TETHER_TOKEN=<secret>.";
     };
 
+    memory = {
+      enable = lib.mkEnableOption "Tether Shared Memory Service (Mem0 / SQLite hybrid)";
+
+      port = lib.mkOption {
+        type = lib.types.int;
+        default = 7422;
+        description = "Loopback TCP port for the Tether Shared Memory Service.";
+      };
+
+      srcDir = lib.mkOption {
+        type = lib.types.path;
+        default = if self != null then "${self}/memory" else "/opt/tether-src/memory";
+        description = "Directory containing the Tether Shared Memory Python source.";
+      };
+
+      dbPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/var/lib/tether/memory.db";
+        description = "Path to the persistent SQLite database for tether-memory.";
+      };
+    };
+
     voice = {
       enable = lib.mkEnableOption "Tether Jarvis Voice Gateway";
 
@@ -60,8 +82,8 @@ in
 
       defaultVoice = lib.mkOption {
         type = lib.types.str;
-        default = "am_adam";
-        description = "Default Kokoro-82M TTS voice (e.g. am_adam, af_heart).";
+        default = "bf_emma";
+        description = "Default Kokoro-82M TTS voice (e.g. bf_emma, am_adam, af_heart).";
       };
 
       fallbackGpuUrls = lib.mkOption {
@@ -172,25 +194,22 @@ in
       };
     };
 
-    systemd.services.tether-voice = lib.mkIf cfg.voice.enable {
-      description = "Tether Jarvis Voice Gateway";
-      after = [ "network-online.target" "tether-server.service" ];
+    systemd.services.tether-memory = lib.mkIf cfg.memory.enable {
+      description = "Tether Shared Memory Service";
+      after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
-      path = [ pkgs.tailscale ];
-
       environment = {
-        TETHER_SERVER = "http://127.0.0.1:7420";
-        DEFAULT_VOICE = cfg.voice.defaultVoice;
-        VOICE_GPU_URLS = lib.concatStringsSep "," cfg.voice.fallbackGpuUrls;
+        MEMORY_DB_PATH = cfg.memory.dbPath;
       };
 
       serviceConfig = {
         User = "tether";
         Group = "tether";
-        WorkingDirectory = cfg.voice.srcDir;
-        ExecStart = "${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}";
+        StateDirectory = "tether";
+        WorkingDirectory = cfg.memory.srcDir;
+        ExecStart = "${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.memory.port}";
         Restart = "on-failure";
         RestartSec = 5;
         EnvironmentFile = lib.mkIf (cfg.tokenFile != null) cfg.tokenFile;
@@ -199,6 +218,54 @@ in
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = true;
+        ReadWritePaths = [ "/var/lib/tether" ];
+      };
+    };
+
+    systemd.services.tether-voice = lib.mkIf cfg.voice.enable {
+      description = "Tether Jarvis Voice Gateway";
+      after =
+        [ "network-online.target" "tether-server.service" ]
+        ++ lib.optional cfg.memory.enable "tether-memory.service";
+      wants =
+        [ "network-online.target" ]
+        ++ lib.optional cfg.memory.enable "tether-memory.service";
+      wantedBy = [ "multi-user.target" ];
+
+      path = [
+        "/var/lib/tether/.local"
+        "/var/lib/tether/.npm-global"
+        pkgs.tailscale
+        pkgs.ripgrep
+        pkgs.nodejs_22
+        pkgs.openssh
+        pkgs.git
+      ];
+
+      environment = {
+        HOME = "/var/lib/tether";
+        TETHER_SERVER = "http://127.0.0.1:7420";
+        DEFAULT_VOICE = cfg.voice.defaultVoice;
+        VOICE_GPU_URLS = lib.concatStringsSep "," cfg.voice.fallbackGpuUrls;
+        JAM_DB_PATH = "/var/lib/tether/jam.db";
+        JAM_MEMORY_DIR = "/var/lib/tether/jam-memory";
+        MEMORY_URL = "http://127.0.0.1:${toString cfg.memory.port}";
+        PYTHONPATH = "${cfg.voice.srcDir}/..";
+      };
+
+      serviceConfig = {
+        User = "tether";
+        Group = "tether";
+        StateDirectory = "tether";
+        WorkingDirectory = cfg.voice.srcDir;
+        ExecStart = "${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}";
+        Restart = "on-failure";
+        RestartSec = 5;
+        EnvironmentFile = lib.mkIf (cfg.tokenFile != null) cfg.tokenFile;
+
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [ "/var/lib/tether" ];
       };
     };
 

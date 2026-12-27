@@ -167,6 +167,7 @@ mod tests {
             assigned_node_id: None,
             exit_code: None,
             result_summary: None,
+            idempotency_key: None,
             created_at: Utc::now(),
             started_at: None,
             finished_at: None,

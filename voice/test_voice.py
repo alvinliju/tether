@@ -145,7 +145,7 @@ class GpuDiscoveryAndFailoverTests(unittest.IsolatedAsyncioTestCase):
             if request.url.host == "100.64.0.10":
                 return httpx.Response(503, text="overloaded")
             body = json.loads(request.content.decode())
-            self.assertEqual(body["voice"], "am_adam")
+            self.assertEqual(body["voice"], "bf_emma")
             return httpx.Response(200, content=b"ID3-fake-mp3-bytes")
 
         backends = [
@@ -156,7 +156,7 @@ class GpuDiscoveryAndFailoverTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=transport) as client:
             audio, media_type, used = await server.synthesize_speech(
                 "All clear.",
-                voice="am_adam",
+                voice="bf_emma",
                 backends=backends,
                 client=client,
             )
@@ -297,42 +297,87 @@ class GatewayEndpointTests(unittest.TestCase):
 
     def test_pwa_and_health_endpoints(self) -> None:
         with patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=[])):
-            r_html = self.client.get("/jarvis")
-            self.assertEqual(r_html.status_code, 200)
-            self.assertIn("Jarvis", r_html.text)
+            for path in ("/jam", "/jam/", "/jarvis", "/jarvis/"):
+                r_html = self.client.get(path)
+                self.assertEqual(r_html.status_code, 200, msg=path)
+                self.assertIn("<title>Jam</title>", r_html.text, msg=path)
+                self.assertIn("bf_emma", r_html.text, msg=path)
 
-            r_manifest = self.client.get("/jarvis/manifest.json")
-            self.assertEqual(r_manifest.status_code, 200)
-            self.assertEqual(r_manifest.json()["short_name"], "Jarvis")
+            for mpath in ("/jam/manifest.json", "/jarvis/manifest.json"):
+                r_manifest = self.client.get(mpath)
+                self.assertEqual(r_manifest.status_code, 200, msg=mpath)
+                manifest = r_manifest.json()
+                self.assertEqual(manifest["short_name"], "Jam")
+                self.assertEqual(manifest["start_url"], "/jam")
 
-            r_health = self.client.get("/voice/health")
-            self.assertEqual(r_health.status_code, 200)
-            self.assertTrue(r_health.json()["ok"])
-            self.assertEqual(r_health.json()["default_voice"], "am_adam")
-            self.assertIn("brain_mode", r_health.json())
+            for hpath in ("/voice/health", "/jam/health"):
+                r_health = self.client.get(hpath)
+                self.assertEqual(r_health.status_code, 200, msg=hpath)
+                body = r_health.json()
+                self.assertTrue(body["ok"])
+                self.assertEqual(body["name"], "Jam")
+                self.assertEqual(body["default_voice"], "bf_emma")
+                self.assertIn("gpu_backends", body)
+                self.assertIn("jam", body)
 
-    def test_session_history_and_reset_endpoints(self) -> None:
-        server.orchestrator.reset()
-        server.orchestrator.session.add_message("user", "Hey Jarvis")
-        server.orchestrator.record_proactive_event("Build finished cleanly.")
+    def test_session_history_reset_evals_and_triggers_endpoints(self) -> None:
+        class FakeStore:
+            def __init__(self) -> None:
+                self.turns = [{"role": "user", "content": "Hey Jam"}]
 
-        r_hist = self.client.get("/voice/session/history")
-        self.assertEqual(r_hist.status_code, 200)
-        msgs = r_hist.json()["messages"]
-        self.assertEqual(len(msgs), 2)
-        self.assertIn("Build finished cleanly.", msgs[1]["content"])
+            def recent_turns(self):
+                return list(self.turns)
 
-        r_reset = self.client.post("/voice/session/reset")
-        self.assertEqual(r_reset.status_code, 200)
-        self.assertEqual(r_reset.json()["messages"], [])
-        self.assertEqual(self.client.get("/voice/session/history").json()["messages"], [])
+            def clear_turns(self):
+                self.turns.clear()
+
+            def list_evals(self):
+                return [{"id": "e1", "score": 1.0}]
+
+            def list_triggers(self):
+                return [{"id": "t1", "name": "morning"}]
+
+        class FakeHarness:
+            def __init__(self) -> None:
+                self.store = FakeStore()
+
+            def health(self):
+                return {"ok": True, "engine": "fake"}
+
+        fake = FakeHarness()
+        with patch.object(server, "harness", fake):
+            for hpath in ("/voice/session/history", "/jam/history"):
+                r_hist = self.client.get(hpath)
+                self.assertEqual(r_hist.status_code, 200)
+                self.assertEqual(len(r_hist.json()["messages"]), 1)
+
+            r_evals = self.client.get("/jam/evals")
+            self.assertEqual(r_evals.status_code, 200)
+            self.assertEqual(r_evals.json()["evals"], [{"id": "e1", "score": 1.0}])
+
+            r_triggers = self.client.get("/jam/triggers")
+            self.assertEqual(r_triggers.status_code, 200)
+            self.assertEqual(r_triggers.json()["triggers"], [{"id": "t1", "name": "morning"}])
+
+            r_reset = self.client.post("/jam/reset")
+            self.assertEqual(r_reset.status_code, 200)
+            self.assertEqual(r_reset.json()["messages"], [])
+            self.assertEqual(self.client.get("/voice/session/history").json()["messages"], [])
 
     def test_websocket_empty_transcript_is_silent(self) -> None:
+        stream_called = False
+
+        async def fake_stream_turn(user_text: str, source: str = "voice"):
+            nonlocal stream_called
+            stream_called = True
+            yield {"type": "final", "text": "should not run"}
+
         with (
             patch.object(
                 server, "transcribe_audio", new=AsyncMock(return_value=("", "alvin-nix"))
             ),
             patch.object(server, "synthesize_speech", new=AsyncMock()) as mock_tts,
+            patch.object(server.harness, "stream_turn", side_effect=fake_stream_turn),
         ):
             with self.client.websocket_connect("/voice/session") as ws:
                 ws.send_bytes(b"silent-audio-frame")
@@ -344,80 +389,99 @@ class GatewayEndpointTests(unittest.TestCase):
                 msg3 = ws.receive_json()
                 self.assertEqual(msg3["type"], "turn_done")
             mock_tts.assert_not_awaited()
+            self.assertFalse(stream_called)
 
     def test_websocket_text_turn_browser_tts_fallback(self) -> None:
+        async def fake_stream_turn(user_text: str, source: str = "voice"):
+            self.assertEqual(source, "voice")
+            yield {"type": "clause", "text": "Two machines are online."}
+            yield {"type": "clause", "text": "All clear."}
+            yield {"type": "final", "text": "Two machines are online. All clear.", "action": "status", "job_id": None}
+
         with (
             patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=[])),
-            patch.object(
-                server,
-                "route_intent",
-                new=AsyncMock(
-                    return_value=server.IntentResult(
-                        reply="Two machines are online. All clear.",
-                        action="status",
-                    )
-                ),
-            ),
+            patch.object(server.harness, "stream_turn", side_effect=fake_stream_turn),
         ):
             with self.client.websocket_connect("/voice/session") as ws:
                 ws.send_json({"type": "text", "text": "status"})
                 msg1 = ws.receive_json()
                 self.assertEqual(msg1["type"], "transcript")
-                ack_msg = ws.receive_json()
-                self.assertEqual(ack_msg["type"], "ack")
                 phase_msg = ws.receive_json()
                 self.assertEqual(phase_msg["type"], "phase")
                 self.assertEqual(phase_msg["phase"], "thinking")
-                msg2 = ws.receive_json()
-                self.assertEqual(msg2["type"], "reply_text")
-                self.assertTrue(msg2["fallback_browser_tts"])
-                msg3 = ws.receive_json()
-                self.assertEqual(msg3["type"], "turn_done")
+                c1 = ws.receive_json()
+                self.assertEqual(c1["type"], "reply_text")
+                self.assertEqual(c1["text"], "Two machines are online.")
+                self.assertFalse(c1["append"])
+                self.assertTrue(c1["fallback_browser_tts"])
+                c2 = ws.receive_json()
+                self.assertEqual(c2["type"], "reply_text")
+                self.assertEqual(c2["text"], "All clear.")
+                self.assertTrue(c2["append"])
+                self.assertTrue(c2["fallback_browser_tts"])
+                done = ws.receive_json()
+                self.assertEqual(done["type"], "turn_done")
 
-    def test_websocket_text_turn_streams_gpu_audio_sentences(self) -> None:
+    def test_websocket_streaming_clause_to_tts_pipelining(self) -> None:
         fake_backends = [{"name": "alvin-nix", "url": "http://100.64.0.10:8000", "load": 0.1}]
+
+        async def fake_stream_turn(user_text: str, source: str = "voice"):
+            yield {"type": "clause", "text": "First clause."}
+            yield {"type": "clause", "text": "Second clause."}
+            yield {"type": "final", "text": "First clause. Second clause.", "action": "chat", "job_id": None}
+
         with (
             patch.object(
                 server, "pick_gpu_backends", new=AsyncMock(return_value=fake_backends)
             ),
-            patch.object(
-                server,
-                "route_intent",
-                new=AsyncMock(
-                    return_value=server.IntentResult(
-                        reply="First sentence. Second sentence.",
-                        action="status",
-                    )
-                ),
-            ),
+            patch.object(server.harness, "stream_turn", side_effect=fake_stream_turn),
             patch.object(
                 server,
                 "synthesize_speech",
                 new=AsyncMock(
                     side_effect=[
-                        (b"audio-chunk-1", "audio/mpeg", "alvin-nix"),
-                        (b"audio-chunk-2", "audio/mpeg", "alvin-nix"),
+                        (b"audio-chunk-1", "audio/wav", "alvin-nix"),
+                        (b"audio-chunk-2", "audio/wav", "alvin-nix"),
                     ]
                 ),
             ),
         ):
             with self.client.websocket_connect("/voice/session") as ws:
-                ws.send_json({"type": "config", "voice": "af_heart"})
+                ws.send_json({"type": "config", "voice": "bf_emma"})
                 ack = ws.receive_json()
                 self.assertEqual(ack["type"], "config_ack")
-                self.assertEqual(ack["config"]["voice"], "af_heart")
+                self.assertEqual(ack["config"]["voice"], "bf_emma")
 
-                ws.send_json({"type": "text", "text": "status"})
+                ws.send_json({"type": "text", "text": "hello jam"})
                 self.assertEqual(ws.receive_json()["type"], "transcript")
-                self.assertEqual(ws.receive_json()["type"], "ack")
                 self.assertEqual(ws.receive_json()["type"], "phase")
-                reply_msg = ws.receive_json()
-                self.assertEqual(reply_msg["type"], "reply_text")
-                self.assertFalse(reply_msg["fallback_browser_tts"])
-                self.assertEqual(reply_msg["backend"], "alvin-nix")
+
+                # Clause 1 arrives with audio immediately before clause 2
+                r1 = ws.receive_json()
+                self.assertEqual(r1["type"], "reply_text")
+                self.assertEqual(r1["text"], "First clause.")
+                self.assertFalse(r1["append"])
+                self.assertFalse(r1["fallback_browser_tts"])
+                self.assertEqual(r1["backend"], "alvin-nix")
                 self.assertEqual(ws.receive_bytes(), b"audio-chunk-1")
+
+                # Clause 2 arrives with append=True and its audio
+                r2 = ws.receive_json()
+                self.assertEqual(r2["type"], "reply_text")
+                self.assertEqual(r2["text"], "Second clause.")
+                self.assertTrue(r2["append"])
                 self.assertEqual(ws.receive_bytes(), b"audio-chunk-2")
+
                 self.assertEqual(ws.receive_json()["type"], "turn_done")
+
+    def test_websocket_barge_in_calls_harness_interrupt(self) -> None:
+        mock_interrupt = AsyncMock()
+        with patch.object(server.harness, "interrupt", new=mock_interrupt):
+            with self.client.websocket_connect("/voice/session") as ws:
+                ws.send_json({"type": "barge_in"})
+                ack = ws.receive_json()
+                self.assertEqual(ack["type"], "barge_in_ack")
+        mock_interrupt.assert_awaited_once()
 
 
 class OrchestratorTests(unittest.IsolatedAsyncioTestCase):

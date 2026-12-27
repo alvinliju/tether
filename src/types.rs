@@ -146,6 +146,8 @@ pub struct SubmitJobRequest {
     #[serde(default)]
     pub constraints: JobConstraints,
     pub priority: Option<i32>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +166,8 @@ pub struct Job {
     pub assigned_node_id: Option<String>,
     pub exit_code: Option<i32>,
     pub result_summary: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -217,4 +221,69 @@ pub struct UpsertSecretRequest {
     pub target_path: Option<String>,
     pub ciphertext: String,
     pub nonce: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submit_job_request_idempotency_key_deserialization() {
+        let with_key: SubmitJobRequest = serde_json::from_str(
+            r#"{
+                "runner": "codex",
+                "prompt": "fix bug",
+                "idempotency_key": "req-123"
+            }"#,
+        )
+        .expect("should deserialize with idempotency_key");
+        assert_eq!(with_key.idempotency_key.as_deref(), Some("req-123"));
+
+        let without_key: SubmitJobRequest = serde_json::from_str(
+            r#"{
+                "runner": "codex",
+                "prompt": "fix bug"
+            }"#,
+        )
+        .expect("should deserialize without idempotency_key");
+        assert_eq!(without_key.idempotency_key, None);
+
+        let null_key: SubmitJobRequest = serde_json::from_str(
+            r#"{
+                "runner": "codex",
+                "prompt": "fix bug",
+                "idempotency_key": null
+            }"#,
+        )
+        .expect("should deserialize null idempotency_key");
+        assert_eq!(null_key.idempotency_key, None);
+    }
+
+    #[test]
+    fn job_idempotency_key_roundtrip() {
+        let job = Job {
+            id: Uuid::new_v4(),
+            name: "test".to_string(),
+            runner: "codex".to_string(),
+            prompt: "hello".to_string(),
+            repo_url: None,
+            base_branch: None,
+            push_branch: None,
+            use_nix_shell: false,
+            constraints: JobConstraints::default(),
+            priority: 50,
+            status: "queued".to_string(),
+            assigned_node_id: None,
+            exit_code: None,
+            result_summary: None,
+            idempotency_key: Some("idem-abc".to_string()),
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+        };
+
+        let json = serde_json::to_string(&job).expect("serialize job");
+        let parsed: Job = serde_json::from_str(&json).expect("deserialize job");
+        assert_eq!(parsed.idempotency_key.as_deref(), Some("idem-abc"));
+    }
 }

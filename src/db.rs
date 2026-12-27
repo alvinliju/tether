@@ -9,6 +9,50 @@ use crate::types::{
     RunnerKind, SubmitJobRequest, UpsertSecretRequest,
 };
 
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_init.sql"),
+    include_str!("../migrations/002_idempotency.sql"),
+];
+
+const ORPHAN_JOB_RESULT_SUMMARY: &str = "Worker node went offline unexpectedly";
+
+const MARK_STALE_NODES_AND_REAP_SQL: &str = r#"
+WITH offlined_nodes AS (
+    UPDATE nodes
+    SET status = 'offline', active_jobs = 0
+    WHERE status != 'offline' AND last_heartbeat < $1
+    RETURNING id
+),
+reaped_jobs AS (
+    UPDATE jobs
+    SET
+        status = 'failed',
+        finished_at = NOW(),
+        result_summary = $2
+    WHERE status = 'running'
+      AND assigned_node_id IN (SELECT id FROM offlined_nodes)
+    RETURNING id
+)
+SELECT
+    (SELECT COUNT(*) FROM offlined_nodes) AS offlined_count,
+    (SELECT COUNT(*) FROM reaped_jobs) AS reaped_count
+"#;
+
+pub(crate) fn migration_statements() -> Vec<&'static str> {
+    MIGRATIONS
+        .iter()
+        .flat_map(|sql| sql.split(';'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn normalize_idempotency_key(key: Option<&str>) -> Option<String> {
+    key.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 #[derive(Clone)]
 pub struct Db {
     pool: PgPool,
@@ -24,13 +68,8 @@ impl Db {
     }
 
     pub async fn init_schema(&self) -> Result<(), sqlx::Error> {
-        let sql = include_str!("../migrations/001_init.sql");
-        for stmt in sql.split(';') {
-            let trimmed = stmt.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            sqlx::query(trimmed).execute(&self.pool).await?;
+        for stmt in migration_statements() {
+            sqlx::query(stmt).execute(&self.pool).await?;
         }
         Ok(())
     }
@@ -110,21 +149,34 @@ impl Db {
 
     pub async fn mark_stale_nodes_offline(&self, stale_secs: i64) -> Result<u64, sqlx::Error> {
         let cutoff = Utc::now() - Duration::seconds(stale_secs.max(1));
-        let res = sqlx::query(
-            r#"
-            UPDATE nodes
-            SET status = 'offline', active_jobs = 0
-            WHERE status != 'offline' AND last_heartbeat < $1
-            "#,
-        )
-        .bind(cutoff)
-        .execute(&self.pool)
-        .await?;
+        let row = sqlx::query(MARK_STALE_NODES_AND_REAP_SQL)
+            .bind(cutoff)
+            .bind(ORPHAN_JOB_RESULT_SUMMARY)
+            .fetch_one(&self.pool)
+            .await?;
 
-        Ok(res.rows_affected())
+        let offlined_count: i64 = row.try_get("offlined_count")?;
+        let reaped_count: i64 = row.try_get("reaped_count")?;
+        if reaped_count > 0 {
+            tracing::warn!(
+                offlined_nodes = offlined_count,
+                reaped_jobs = reaped_count,
+                "failed orphan running jobs on newly offlined nodes"
+            );
+        }
+
+        Ok(offlined_count.max(0) as u64)
     }
 
     pub async fn create_job(&self, req: &SubmitJobRequest) -> Result<Job, sqlx::Error> {
+        let idempotency_key = normalize_idempotency_key(req.idempotency_key.as_deref());
+
+        if let Some(ref key) = idempotency_key {
+            if let Some(existing) = self.get_job_by_idempotency_key(key).await? {
+                return Ok(existing);
+            }
+        }
+
         let id = Uuid::new_v4();
         let runner = RunnerKind::parse(&req.runner)
             .map(|r| r.as_str().to_string())
@@ -165,14 +217,15 @@ impl Db {
 
         let priority = req.priority.unwrap_or(50);
 
-        let row = sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO jobs (
                 id, name, runner, prompt,
                 repo_url, base_branch, push_branch,
-                use_nix_shell, constraints, priority, status
+                use_nix_shell, constraints, priority, status, idempotency_key
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued')
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'queued', $11)
+            ON CONFLICT (idempotency_key) DO NOTHING
             RETURNING *
             "#,
         )
@@ -186,10 +239,39 @@ impl Db {
         .bind(req.use_nix_shell)
         .bind(Json(&req.constraints))
         .bind(priority)
-        .fetch_one(&self.pool)
+        .bind(&idempotency_key)
+        .fetch_optional(&self.pool)
         .await?;
 
-        row_to_job(&row)
+        if let Some(row) = inserted {
+            return row_to_job(&row);
+        }
+
+        if let Some(ref key) = idempotency_key {
+            if let Some(existing) = self.get_job_by_idempotency_key(key).await? {
+                return Ok(existing);
+            }
+        }
+
+        Err(sqlx::Error::RowNotFound)
+    }
+
+    pub async fn get_job_by_idempotency_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<Job>, sqlx::Error> {
+        let row = sqlx::query(
+            r#"
+            SELECT *
+            FROM jobs
+            WHERE idempotency_key = $1
+            "#,
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.as_ref().map(row_to_job).transpose()
     }
 
     pub async fn list_jobs(&self, limit: i64) -> Result<Vec<Job>, sqlx::Error> {
@@ -464,6 +546,7 @@ fn row_to_job(row: &PgRow) -> Result<Job, sqlx::Error> {
         assigned_node_id: row.try_get("assigned_node_id")?,
         exit_code: row.try_get("exit_code")?,
         result_summary: row.try_get("result_summary")?,
+        idempotency_key: row.try_get("idempotency_key")?,
         created_at: row.try_get("created_at")?,
         started_at: row.try_get("started_at")?,
         finished_at: row.try_get("finished_at")?,
@@ -489,4 +572,51 @@ fn row_to_secret(row: &PgRow) -> Result<EncryptedSecret, sqlx::Error> {
         nonce: row.try_get("nonce")?,
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrations_include_idempotency_column() {
+        let stmts = migration_statements();
+        assert!(
+            stmts.iter().any(|s| s.contains("CREATE TABLE IF NOT EXISTS jobs")),
+            "001_init.sql should be included"
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS idempotency_key TEXT UNIQUE")),
+            "002_idempotency.sql should be included"
+        );
+    }
+
+    #[test]
+    fn normalize_idempotency_key_trims_and_filters_empty() {
+        assert_eq!(normalize_idempotency_key(None), None);
+        assert_eq!(normalize_idempotency_key(Some("")), None);
+        assert_eq!(normalize_idempotency_key(Some("   \t\n  ")), None);
+        assert_eq!(
+            normalize_idempotency_key(Some("  job-key-42  ")),
+            Some("job-key-42".to_string())
+        );
+    }
+
+    #[test]
+    fn orphan_reaping_query_marks_running_jobs_failed() {
+        assert_eq!(
+            ORPHAN_JOB_RESULT_SUMMARY,
+            "Worker node went offline unexpectedly"
+        );
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("UPDATE nodes"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("SET status = 'offline', active_jobs = 0"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("UPDATE jobs"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("status = 'failed'"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("finished_at = NOW()"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("result_summary = $2"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("WHERE status = 'running'"));
+        assert!(MARK_STALE_NODES_AND_REAP_SQL.contains("assigned_node_id IN (SELECT id FROM offlined_nodes)"));
+    }
 }

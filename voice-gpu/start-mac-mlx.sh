@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1-command Apple Silicon MLX Voice Worker (Kokoro-82M + mlx-whisper on Metal GPU)
+# 1-command Apple Silicon Voice Worker (mlx-whisper STT + fast kokoro-onnx / mlx-audio TTS)
 # Exposes :8000 over Tailscale and registers this Mac with Tether as a `voice-gpu` node.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TETHER_SERVER="${TETHER_SERVER:-http://core-hel1:7420}"
 VOICE_PORT="${VOICE_PORT:-8000}"
 
-echo "[tether-mlx] Starting Apple Silicon MLX Voice Worker on 0.0.0.0:${VOICE_PORT}..."
-echo "[tether-mlx] First run downloads mlx-whisper + Kokoro-82M (~350 MB total)."
+echo "[tether-mlx] Starting Apple Silicon Voice Worker on 0.0.0.0:${VOICE_PORT}..."
+echo "[tether-mlx] First run downloads mlx-whisper + kokoro-onnx models into ~/.cache/tether-kokoro/."
 
 TETHER_BIN="${TETHER_BIN:-$(command -v tether || echo "$SCRIPT_DIR/../target/debug/tether")}"
 if [[ -x "$TETHER_BIN" ]]; then
@@ -28,6 +28,8 @@ exec uv run \
   --with python-multipart \
   --with httpx \
   --with numpy \
+  --with kokoro-onnx \
+  --with soundfile \
   --with mlx-whisper \
   --with mlx-audio \
   --with "misaki[en]" \

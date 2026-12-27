@@ -1,21 +1,22 @@
-"""Standalone Jarvis Voice Gateway for Tether.
+"""Standalone Jam Voice Gateway for Tether.
 
-Bridges a minimal single-orb phone PWA to Tether's cluster API and
-Tailscale-hosted Speaches GPU workers (Parakeet STT + Kokoro TTS) with
-dynamic load-based discovery, automatic failover, sentence-streamed TTS,
-and instant barge-in.
+Bridges a minimal single-orb phone PWA to the Jam harness and
+Tailscale-hosted GPU workers (Whisper/Parakeet STT + Kokoro TTS) with
+dynamic load-based discovery, automatic failover, clause-streamed TTS
+pipelining, and instant barge-in.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 import httpx
@@ -23,6 +24,12 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSock
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
+
+VOICE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = VOICE_DIR.parent
+for _p in (str(REPO_ROOT), str(VOICE_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 try:
     from .orchestrator import (
@@ -50,6 +57,11 @@ except ImportError:
         is_fast_smalltalk,
         match_smalltalk,
     )
+
+try:
+    from jam.harness import JamHarness as _JamHarnessCls
+except ImportError:
+    _JamHarnessCls = None
 
 logger = logging.getLogger("tether.voice")
 logging.basicConfig(
@@ -99,7 +111,7 @@ def tts_model() -> str:
 
 
 def default_voice() -> str:
-    return _env("DEFAULT_VOICE", "am_adam")
+    return _env("DEFAULT_VOICE", "bf_emma")
 
 
 def voice_gpu_port() -> int:
@@ -120,6 +132,76 @@ class NoGpuBackendError(RuntimeError):
 
 
 orchestrator = JarvisOrchestrator()
+
+
+class _FallbackJamStore:
+    """Fallback store adapter backed by JarvisOrchestrator when jam.harness is absent."""
+
+    def __init__(self, orch: JarvisOrchestrator) -> None:
+        self._orch = orch
+
+    def recent_turns(self) -> list[dict[str, Any]]:
+        return self._orch.history()
+
+    def clear_turns(self) -> None:
+        self._orch.reset()
+
+    def list_evals(self) -> list[dict[str, Any]]:
+        return []
+
+    def list_triggers(self) -> list[dict[str, Any]]:
+        return []
+
+
+class _FallbackJamHarness:
+    """Adapter implementing the JamHarness contract using JarvisOrchestrator."""
+
+    def __init__(self, orch: JarvisOrchestrator) -> None:
+        self._orch = orch
+        self.store = _FallbackJamStore(orch)
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        source: str = "voice",
+    ) -> AsyncIterator[dict[str, Any]]:
+        result = await route_intent(user_text)
+        for sentence in split_sentences(result.reply):
+            yield {"type": "clause", "text": sentence}
+        yield {
+            "type": "final",
+            "text": result.reply,
+            "action": result.action,
+            "job_id": result.job_id,
+            "job_name": result.job_name,
+            "runner": result.runner,
+        }
+
+    async def interrupt(self) -> None:
+        return None
+
+    def record_proactive_event(self, text: str) -> None:
+        self._orch.record_proactive_event(text)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "mode": "fallback",
+            "brain_mode": self._orch.brain_mode(),
+        }
+
+
+harness: Any = (
+    _JamHarnessCls()
+    if _JamHarnessCls is not None
+    else _FallbackJamHarness(orchestrator)
+)
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
 
 
 class TTSRequest(BaseModel):
@@ -221,7 +303,7 @@ async def transcribe_audio(
     backends: list[dict[str, Any]] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[str, str]:
-    """Transcribe audio bytes via the first healthy Speaches GPU backend."""
+    """Transcribe audio bytes via the first healthy Speaches/MLX GPU backend."""
     if not audio_bytes:
         return "", ""
 
@@ -265,7 +347,7 @@ async def synthesize_speech(
     backends: list[dict[str, Any]] | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[bytes, str, str]:
-    """Synthesize speech via the first healthy Speaches Kokoro GPU backend."""
+    """Synthesize speech via the first healthy Kokoro GPU backend."""
     fmt = "wav" if response_format.lower() == "wav" else "mp3"
     media_type = "audio/wav" if fmt == "wav" else "audio/mpeg"
     chosen_voice = (voice or default_voice()).strip() or default_voice()
@@ -296,7 +378,9 @@ async def synthesize_speech(
                 resp.raise_for_status()
                 if not resp.content:
                     raise RuntimeError("Empty audio response")
-                return resp.content, media_type, str(backend.get("name") or backend["url"])
+                resp_ct = (resp.headers.get("content-type") or "").split(";")[0].strip()
+                resolved_media_type = resp_ct or media_type
+                return resp.content, resolved_media_type, str(backend.get("name") or backend["url"])
             except Exception as exc:
                 last_err = exc
                 logger.warning("TTS backend %s failed: %s", backend["url"], exc)
@@ -325,12 +409,10 @@ def split_sentences(text: str) -> list[str]:
 
     for token in tokens:
         buf.append(token)
-        # End of sentence if token finishes with . ! ? (optionally followed by quotes/parens)
         stripped = token.rstrip("\"'”’)")
         if stripped and stripped[-1] in ".!?":
             if stripped[-1] == "." and _ABBREV_RE.search(stripped):
                 continue
-            # Avoid splitting bare numbered list markers like "1."
             if stripped[:-1].isdigit():
                 continue
             sentences.append(" ".join(buf).strip())
@@ -384,7 +466,6 @@ def _clean_spoken_summary(raw: str) -> str:
     s = re.sub(r"^exited\s+with\s+code\s+-?\d+:?\s*", "", s, flags=re.I)
     s = re.sub(r"\[tether\][^\n]*", "", s, flags=re.I)
     s = re.sub(r"\s+", " ", s).strip()
-    # Keep it brief and avoid reading raw CLI flags or long paths aloud
     if not s or len(s) < 3:
         return ""
     if "--" in s and len(s) > 60:
@@ -401,7 +482,7 @@ async def route_intent(
     backends: list[dict[str, Any]] | None = None,
     use_brain: bool | None = None,
 ) -> IntentResult:
-    """Route a spoken or typed turn through the long-running JarvisOrchestrator."""
+    """Route a spoken or typed turn through the JarvisOrchestrator."""
     brain_enabled = (client is None) if use_brain is None else use_brain
     active_backends = backends
     if brain_enabled and active_backends is None:
@@ -415,46 +496,7 @@ async def route_intent(
     )
 
 
-_ACK_CACHE: dict[tuple[str, str, str], bytes] = {}
-
-
-def _pick_ack_phrase(user_text: str) -> str:
-    lower = user_text.lower()
-    if _STATUS_RE.search(lower) or _JOBS_RE.search(lower):
-        return "Checking now."
-    if _CANCEL_RE.search(lower):
-        return "Stopping that now."
-    if _match_remember(user_text) is not None or _match_recall(user_text) is not None:
-        return "One second."
-    return "On it."
-
-
-async def _warm_ack_cache(voice: str, response_format: str) -> None:
-    """Pre-synthesize crisp Jarvis acknowledgement clips so they play with <10ms latency."""
-    phrases = ("On it.", "Checking now.", "One second.")
-    backends = await pick_gpu_backends()
-    if not backends:
-        return
-    async with httpx.AsyncClient(timeout=GPU_TIMEOUT) as gpu_client:
-        for phrase in phrases:
-            key = (voice, response_format, phrase)
-            if key in _ACK_CACHE:
-                continue
-            try:
-                audio_bytes, _, _ = await synthesize_speech(
-                    text=phrase,
-                    voice=voice,
-                    speed=1.12,
-                    response_format=response_format,
-                    backends=backends,
-                    client=gpu_client,
-                )
-                _ACK_CACHE[key] = audio_bytes
-            except Exception:
-                return
-
-
-app = FastAPI(title="Tether Jarvis Voice Gateway", version="0.1.0")
+app = FastAPI(title="Jam — Tether Voice Gateway", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -463,12 +505,15 @@ app.add_middleware(
 )
 
 
+@app.get("/jam")
+@app.get("/jam/")
 @app.get("/jarvis")
 @app.get("/jarvis/")
 async def serve_pwa() -> FileResponse:
     return FileResponse(PWA_DIR / "index.html", media_type="text/html")
 
 
+@app.get("/jam/manifest.json")
 @app.get("/jarvis/manifest.json")
 async def serve_manifest() -> FileResponse:
     return FileResponse(
@@ -478,28 +523,47 @@ async def serve_manifest() -> FileResponse:
 
 
 @app.get("/voice/health")
+@app.get("/jam/health")
 async def voice_health() -> dict[str, Any]:
     backends = await pick_gpu_backends()
+    jam_health = await _maybe_await(harness.health())
     return {
         "ok": True,
+        "name": "Jam",
         "default_voice": default_voice(),
         "gpu_backends": backends,
         "brain_mode": orchestrator.brain_mode(backends=backends),
+        "jam": jam_health,
     }
 
 
 @app.get("/voice/session/history")
+@app.get("/jam/history")
 async def voice_session_history() -> dict[str, Any]:
+    turns = await _maybe_await(harness.store.recent_turns())
     return {
-        "messages": orchestrator.history(),
-        "session_file": str(orchestrator.session.session_file),
+        "messages": turns,
+        "turns": turns,
     }
 
 
 @app.post("/voice/session/reset")
+@app.post("/jam/reset")
 async def voice_session_reset() -> dict[str, Any]:
-    orchestrator.reset()
+    await _maybe_await(harness.store.clear_turns())
     return {"ok": True, "messages": []}
+
+
+@app.get("/jam/evals")
+async def jam_evals() -> dict[str, Any]:
+    evals = await _maybe_await(harness.store.list_evals())
+    return {"evals": evals}
+
+
+@app.get("/jam/triggers")
+async def jam_triggers() -> dict[str, Any]:
+    triggers = await _maybe_await(harness.store.list_triggers())
+    return {"triggers": triggers}
 
 
 @app.get("/voice/backends")
@@ -563,6 +627,62 @@ async def voice_session(ws: WebSocket) -> None:
         async with send_lock:
             await ws.send_bytes(data)
 
+    async def speak_clause(
+        clause: str,
+        *,
+        append: bool,
+        backends: list[dict[str, Any]],
+        gpu_client: httpx.AsyncClient,
+        proactive: bool = False,
+    ) -> bool:
+        """Synthesize and stream a single clause immediately. Returns True if GPU TTS succeeded."""
+        if not backends:
+            await safe_send_json(
+                {
+                    "type": "reply_text",
+                    "text": clause,
+                    "append": append,
+                    "fallback_browser_tts": True,
+                    "proactive": proactive,
+                }
+            )
+            return False
+
+        try:
+            audio_bytes, media_type, backend_name = await synthesize_speech(
+                text=clause,
+                voice=str(config["voice"]),
+                speed=float(config["speed"]),
+                response_format=str(config["response_format"]),
+                backends=backends,
+                client=gpu_client,
+            )
+        except NoGpuBackendError:
+            await safe_send_json(
+                {
+                    "type": "reply_text",
+                    "text": clause,
+                    "append": append,
+                    "fallback_browser_tts": True,
+                    "proactive": proactive,
+                }
+            )
+            return False
+
+        await safe_send_json(
+            {
+                "type": "reply_text",
+                "text": clause,
+                "append": append,
+                "fallback_browser_tts": False,
+                "backend": backend_name,
+                "media_type": media_type,
+                "proactive": proactive,
+            }
+        )
+        await safe_send_bytes(audio_bytes)
+        return True
+
     async def speak_reply(reply_text: str, *, proactive: bool = False) -> None:
         sentences = split_sentences(reply_text)
         if not sentences:
@@ -570,55 +690,15 @@ async def voice_session(ws: WebSocket) -> None:
             return
 
         backends = await pick_gpu_backends()
-        if not backends:
-            await safe_send_json(
-                {
-                    "type": "reply_text",
-                    "text": reply_text,
-                    "fallback_browser_tts": True,
-                    "proactive": proactive,
-                }
-            )
-            await safe_send_json({"type": "turn_done", "proactive": proactive})
-            return
-
-        sent_header = False
         async with httpx.AsyncClient(timeout=GPU_TIMEOUT) as gpu_client:
             for idx, sentence in enumerate(sentences):
-                try:
-                    audio_bytes, media_type, backend_name = await synthesize_speech(
-                        text=sentence,
-                        voice=str(config["voice"]),
-                        speed=float(config["speed"]),
-                        response_format=str(config["response_format"]),
-                        backends=backends,
-                        client=gpu_client,
-                    )
-                except NoGpuBackendError:
-                    if not sent_header:
-                        await safe_send_json(
-                            {
-                                "type": "reply_text",
-                                "text": reply_text,
-                                "fallback_browser_tts": True,
-                                "proactive": proactive,
-                            }
-                        )
-                    break
-
-                if not sent_header:
-                    sent_header = True
-                    await safe_send_json(
-                        {
-                            "type": "reply_text",
-                            "text": reply_text,
-                            "fallback_browser_tts": False,
-                            "backend": backend_name,
-                            "media_type": media_type,
-                            "proactive": proactive,
-                        }
-                    )
-                await safe_send_bytes(audio_bytes)
+                await speak_clause(
+                    sentence,
+                    append=idx > 0,
+                    backends=backends,
+                    gpu_client=gpu_client,
+                    proactive=proactive,
+                )
 
         await safe_send_json({"type": "turn_done", "proactive": proactive})
 
@@ -654,7 +734,7 @@ async def voice_session(ws: WebSocket) -> None:
                         )
                     else:
                         msg = "Canceled that run."
-                    orchestrator.record_proactive_event(msg)
+                    await _maybe_await(harness.record_proactive_event(msg))
                     try:
                         await speak_reply(msg, proactive=True)
                     except Exception:
@@ -663,34 +743,49 @@ async def voice_session(ws: WebSocket) -> None:
 
     async def handle_text_turn(user_text: str) -> None:
         try:
-            voice_name = str(config["voice"])
-            resp_fmt = str(config["response_format"])
+            await safe_send_json({"type": "phase", "phase": "thinking"})
 
-            # Stage 1: Instant initial acknowledgement -> Thinking state (skip for fast smalltalk)
-            should_warm_ack = False
-            if not is_fast_smalltalk(user_text):
-                ack_phrase = _pick_ack_phrase(user_text)
-                cached = _ACK_CACHE.get((voice_name, resp_fmt, ack_phrase))
-                await safe_send_json({"type": "ack", "text": ack_phrase})
-                if cached:
-                    await safe_send_bytes(cached)
-                else:
-                    should_warm_ack = True
-                await safe_send_json({"type": "phase", "phase": "thinking"})
+            backends = await pick_gpu_backends()
+            sent_any_clause = False
+            final_event: dict[str, Any] | None = None
 
-            # Stage 2: Route intent & execute
-            result = await route_intent(user_text)
+            async with httpx.AsyncClient(timeout=GPU_TIMEOUT) as gpu_client:
+                async for event in harness.stream_turn(user_text, source="voice"):
+                    ev_type = str(event.get("type") or "")
+                    if ev_type == "clause":
+                        clause = str(event.get("text") or "").strip()
+                        if not clause:
+                            continue
+                        await speak_clause(
+                            clause,
+                            append=sent_any_clause,
+                            backends=backends,
+                            gpu_client=gpu_client,
+                            proactive=False,
+                        )
+                        sent_any_clause = True
+                    elif ev_type == "final":
+                        final_event = event
 
-            # Stage 3: Stream final spoken output
-            await speak_reply(result.reply)
-            if should_warm_ack:
-                asyncio.create_task(_warm_ack_cache(voice_name, resp_fmt))
-            if result.action == "dispatch" and result.job_id:
+                if not sent_any_clause and final_event is not None:
+                    final_text = str(final_event.get("text") or "").strip()
+                    for idx, sentence in enumerate(split_sentences(final_text)):
+                        await speak_clause(
+                            sentence,
+                            append=idx > 0,
+                            backends=backends,
+                            gpu_client=gpu_client,
+                            proactive=False,
+                        )
+
+            await safe_send_json({"type": "turn_done", "proactive": False})
+
+            if final_event and final_event.get("action") == "dispatch" and final_event.get("job_id"):
                 task = asyncio.create_task(
                     watch_job(
-                        result.job_id,
-                        result.job_name or "job",
-                        result.runner or "agent",
+                        str(final_event["job_id"]),
+                        str(final_event.get("job_name") or "job"),
+                        str(final_event.get("runner") or "agent"),
                     )
                 )
                 watcher_tasks.add(task)
@@ -770,12 +865,20 @@ async def voice_session(ws: WebSocket) -> None:
                 await safe_send_json({"type": "config_ack", "config": config})
             elif event_type == "barge_in":
                 cancel_active_turn()
+                try:
+                    await _maybe_await(harness.interrupt())
+                except Exception as exc:
+                    logger.debug("Harness interrupt error: %s", exc)
                 await safe_send_json({"type": "barge_in_ack"})
             elif event_type == "text":
                 user_text = str(payload.get("text") or "").strip()
                 cancel_active_turn()
                 await safe_send_json({"type": "transcript", "text": user_text})
-                active_turn = asyncio.create_task(handle_text_turn(user_text))
+                if not user_text:
+                    await safe_send_json({"type": "silence"})
+                    await safe_send_json({"type": "turn_done"})
+                else:
+                    active_turn = asyncio.create_task(handle_text_turn(user_text))
             else:
                 await safe_send_json(
                     {"type": "error", "message": f"Unknown message type: {event_type}"}

@@ -359,6 +359,7 @@ async fn main() {
                     allow_busy_fallback,
                 },
                 priority: Some(priority),
+                idempotency_key: None,
             };
 
             let client = cli::Client::new(cli.server, cli.token);

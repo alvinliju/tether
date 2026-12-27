@@ -1,16 +1,16 @@
 {
-  "name": "Jarvis — Tether Voice",
-  "short_name": "Jarvis",
-  "description": "Minimal voice interface for Tether cluster control and agent dispatch.",
-  "start_url": "/jarvis/",
-  "scope": "/jarvis/",
+  "name": "Jam",
+  "short_name": "Jam",
+  "description": "Low-latency streaming voice interface for Jam on Tether.",
+  "start_url": "/jam",
+  "scope": "/jam",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#07090d",
-  "theme_color": "#07090d",
+  "background_color": "#0b090c",
+  "theme_color": "#0b090c",
   "icons": [
     {
-      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3CradialGradient id='g' cx='50%25' cy='45%25' r='50%25'%3E%3Cstop offset='0%25' stop-color='%235eead4'/%3E%3Cstop offset='55%25' stop-color='%230ea5e9'/%3E%3Cstop offset='100%25' stop-color='%2307090d' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='112' fill='%2307090d'/%3E%3Ccircle cx='256' cy='256' r='190' fill='url(%23g)'/%3E%3Ccircle cx='256' cy='256' r='118' fill='none' stroke='%2399f6e4' stroke-opacity='0.55' stroke-width='6'/%3E%3C/svg%3E",
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cdefs%3E%3CradialGradient id='g' cx='46%25' cy='42%25' r='54%25'%3E%3Cstop offset='0%25' stop-color='%23fdba74'/%3E%3Cstop offset='52%25' stop-color='%23f43f5e'/%3E%3Cstop offset='100%25' stop-color='%230b090c' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='512' height='512' rx='112' fill='%230b090c'/%3E%3Ccircle cx='256' cy='256' r='190' fill='url(%23g)'/%3E%3Ccircle cx='256' cy='256' r='118' fill='none' stroke='%23fed7aa' stroke-opacity='0.55' stroke-width='6'/%3E%3C/svg%3E",
       "sizes": "512x512",
       "type": "image/svg+xml",
       "purpose": "any maskable"
