@@ -20,7 +20,15 @@
         tether = pkgs.rustPlatform.buildRustPackage {
           pname = "tether";
           version = "0.1.0";
-          src = ./.;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./migrations
+            ];
+          };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
         };

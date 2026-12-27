@@ -7,7 +7,7 @@ let
     if self != null && builtins.hasAttr pkgs.system self.packages
     then self.packages.${pkgs.system}.tether
     else pkgs.tether;
-  voicePython = pkgs.python312.withPackages (ps: [
+  voicePython = pkgs.python3.withPackages (ps: [
     ps.fastapi
     ps.uvicorn
     ps.httpx
@@ -254,12 +254,18 @@ in
         PYTHONPATH = "${cfg.voice.srcDir}/..:/var/lib/tether/pydeps";
       };
 
+      script = ''
+        if [ -x /var/lib/tether/venv312/bin/uvicorn ]; then
+          exec /var/lib/tether/venv312/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}
+        fi
+        exec ${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}
+      '';
+
       serviceConfig = {
         User = "tether";
         Group = "tether";
         StateDirectory = "tether";
         WorkingDirectory = cfg.voice.srcDir;
-        ExecStart = "${voicePython}/bin/uvicorn server:app --host 127.0.0.1 --port ${toString cfg.voice.port}";
         Restart = "on-failure";
         RestartSec = 5;
         EnvironmentFile = lib.mkIf (cfg.tokenFile != null) cfg.tokenFile;
