@@ -9,12 +9,17 @@ pipelining, and instant barge-in.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import inspect
+import io
 import json
 import logging
 import os
 import re
 import sys
+import threading
+import time
+import wave
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
@@ -125,6 +130,55 @@ def voice_gpu_port() -> int:
 def default_dispatch_runner() -> str:
     runner = _env("DEFAULT_DISPATCH_RUNNER", "codex").lower()
     return runner if runner in {"codex", "claude", "grok", "agy", "shell"} else "codex"
+
+
+def tts_local_first() -> bool:
+    return _env("TTS_LOCAL_FIRST", "true").lower() not in {"0", "false", "no", "off"}
+
+
+_chotu_lock = threading.Lock()
+_chotu_backend: Any = None
+_chotu_voice_paths: dict[str, Any] = {}
+
+
+def _chotu_available() -> bool:
+    return importlib.util.find_spec("chotu_tts") is not None
+
+
+def _synthesize_chotu_local(text: str, voice: str) -> bytes | None:
+    """Synthesize speech locally using Chotu-TTS ONNX (~25ms) into 16-bit WAV bytes."""
+    global _chotu_backend
+    try:
+        import numpy as np
+        from chotu_tts import OnnxBackend, get_onnx_model_path, get_vocab_path, get_voice_path
+
+        with _chotu_lock:
+            if _chotu_backend is None:
+                _chotu_backend = OnnxBackend(
+                    model_path=get_onnx_model_path("int8_mm"),
+                    vocab_path=get_vocab_path(),
+                )
+            vp = _chotu_voice_paths.get(voice)
+            if vp is None:
+                vp = get_voice_path(voice)
+                _chotu_voice_paths[voice] = vp
+            audio = _chotu_backend.synthesize(text, voice=voice, voice_path=vp)
+            sample_rate = int(getattr(_chotu_backend, "sample_rate", 24000))
+
+        arr = np.asarray(audio, dtype=np.float32)
+        if arr.size == 0:
+            return None
+        pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm16.tobytes())
+        return buf.getvalue()
+    except Exception as exc:
+        logger.warning("Local chotu-tts synthesis failed: %s", exc)
+        return None
 
 
 class NoGpuBackendError(RuntimeError):
@@ -346,11 +400,19 @@ async def synthesize_speech(
     response_format: str = "mp3",
     backends: list[dict[str, Any]] | None = None,
     client: httpx.AsyncClient | None = None,
+    *,
+    allow_local: bool | None = None,
 ) -> tuple[bytes, str, str]:
-    """Synthesize speech via the first healthy Kokoro GPU backend."""
+    """Synthesize speech via local Chotu-TTS (if enabled) or the first healthy GPU backend."""
     fmt = "wav" if response_format.lower() == "wav" else "mp3"
     media_type = "audio/wav" if fmt == "wav" else "audio/mpeg"
     chosen_voice = (voice or default_voice()).strip() or default_voice()
+
+    use_local = (backends is None) if allow_local is None else allow_local
+    if use_local and tts_local_first() and _chotu_available():
+        wav_bytes = await asyncio.to_thread(_synthesize_chotu_local, text, chosen_voice)
+        if wav_bytes:
+            return wav_bytes, "audio/wav", "chotu-local"
 
     active_backends = backends if backends is not None else await pick_gpu_backends()
     if not active_backends:
@@ -531,6 +593,7 @@ async def voice_health() -> dict[str, Any]:
         "ok": True,
         "name": "Jam",
         "default_voice": default_voice(),
+        "local_tts": "chotu-tts" if _chotu_available() else None,
         "gpu_backends": backends,
         "brain_mode": orchestrator.brain_mode(backends=backends),
         "jam": jam_health,
@@ -634,9 +697,10 @@ async def voice_session(ws: WebSocket) -> None:
         backends: list[dict[str, Any]],
         gpu_client: httpx.AsyncClient,
         proactive: bool = False,
-    ) -> bool:
-        """Synthesize and stream a single clause immediately. Returns True if GPU TTS succeeded."""
-        if not backends:
+    ) -> tuple[bool, str | None, float | None]:
+        """Synthesize and stream a single clause immediately. Returns (ok, backend_name, tts_ms)."""
+        can_local = tts_local_first() and _chotu_available()
+        if not backends and not can_local:
             await safe_send_json(
                 {
                     "type": "reply_text",
@@ -646,8 +710,9 @@ async def voice_session(ws: WebSocket) -> None:
                     "proactive": proactive,
                 }
             )
-            return False
+            return False, None, None
 
+        tts_t0 = time.perf_counter()
         try:
             audio_bytes, media_type, backend_name = await synthesize_speech(
                 text=clause,
@@ -656,6 +721,7 @@ async def voice_session(ws: WebSocket) -> None:
                 response_format=str(config["response_format"]),
                 backends=backends,
                 client=gpu_client,
+                allow_local=can_local,
             )
         except NoGpuBackendError:
             await safe_send_json(
@@ -667,7 +733,8 @@ async def voice_session(ws: WebSocket) -> None:
                     "proactive": proactive,
                 }
             )
-            return False
+            return False, None, None
+        tts_ms = round((time.perf_counter() - tts_t0) * 1000.0, 1)
 
         await safe_send_json(
             {
@@ -681,7 +748,7 @@ async def voice_session(ws: WebSocket) -> None:
             }
         )
         await safe_send_bytes(audio_bytes)
-        return True
+        return True, backend_name, tts_ms
 
     async def speak_reply(reply_text: str, *, proactive: bool = False) -> None:
         sentences = split_sentences(reply_text)
@@ -741,7 +808,18 @@ async def voice_session(ws: WebSocket) -> None:
                         pass
                     return
 
-    async def handle_text_turn(user_text: str) -> None:
+    async def handle_text_turn(
+        user_text: str,
+        *,
+        stt_ms: float | None = None,
+        turn_t0: float | None = None,
+    ) -> None:
+        t0 = turn_t0 if turn_t0 is not None else time.perf_counter()
+        llm_t0 = time.perf_counter()
+        first_clause_ms: float | None = None
+        tts_first_ms: float | None = None
+        tts_backend: str | None = None
+
         try:
             await safe_send_json({"type": "phase", "phase": "thinking"})
 
@@ -756,13 +834,18 @@ async def voice_session(ws: WebSocket) -> None:
                         clause = str(event.get("text") or "").strip()
                         if not clause:
                             continue
-                        await speak_clause(
+                        if first_clause_ms is None:
+                            first_clause_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                        ok, used_backend, clause_tts_ms = await speak_clause(
                             clause,
                             append=sent_any_clause,
                             backends=backends,
                             gpu_client=gpu_client,
                             proactive=False,
                         )
+                        if ok and tts_first_ms is None:
+                            tts_first_ms = clause_tts_ms
+                            tts_backend = used_backend
                         sent_any_clause = True
                     elif ev_type == "final":
                         final_event = event
@@ -770,15 +853,36 @@ async def voice_session(ws: WebSocket) -> None:
                 if not sent_any_clause and final_event is not None:
                     final_text = str(final_event.get("text") or "").strip()
                     for idx, sentence in enumerate(split_sentences(final_text)):
-                        await speak_clause(
+                        if first_clause_ms is None:
+                            first_clause_ms = round((time.perf_counter() - llm_t0) * 1000.0, 1)
+                        ok, used_backend, clause_tts_ms = await speak_clause(
                             sentence,
                             append=idx > 0,
                             backends=backends,
                             gpu_client=gpu_client,
                             proactive=False,
                         )
+                        if ok and tts_first_ms is None:
+                            tts_first_ms = clause_tts_ms
+                            tts_backend = used_backend
 
-            await safe_send_json({"type": "turn_done", "proactive": False})
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            metrics = {
+                "stt_ms": stt_ms,
+                "first_clause_ms": first_clause_ms,
+                "tts_first_ms": tts_first_ms,
+                "total_ms": total_ms,
+                "tts_backend": tts_backend,
+            }
+            logger.info(
+                "Voice turn metrics: stt_ms=%s first_clause_ms=%s tts_first_ms=%s total_ms=%s tts_backend=%s",
+                stt_ms,
+                first_clause_ms,
+                tts_first_ms,
+                total_ms,
+                tts_backend,
+            )
+            await safe_send_json({"type": "turn_done", "proactive": False, "metrics": metrics})
 
             if final_event and final_event.get("action") == "dispatch" and final_event.get("job_id"):
                 task = asyncio.create_task(
@@ -799,6 +903,7 @@ async def voice_session(ws: WebSocket) -> None:
             await safe_send_json({"type": "turn_done"})
 
     async def handle_audio_turn(audio_bytes: bytes) -> None:
+        turn_t0 = time.perf_counter()
         try:
             try:
                 transcript, backend = await transcribe_audio(audio_bytes)
@@ -813,6 +918,7 @@ async def voice_session(ws: WebSocket) -> None:
                 await safe_send_json({"type": "turn_done"})
                 return
 
+            stt_ms = round((time.perf_counter() - turn_t0) * 1000.0, 1)
             await safe_send_json(
                 {"type": "transcript", "text": transcript, "backend": backend}
             )
@@ -820,7 +926,7 @@ async def voice_session(ws: WebSocket) -> None:
                 await safe_send_json({"type": "silence"})
                 await safe_send_json({"type": "turn_done"})
                 return
-            await handle_text_turn(transcript)
+            await handle_text_turn(transcript, stt_ms=stt_ms, turn_t0=turn_t0)
         except asyncio.CancelledError:
             logger.debug("Active audio turn canceled by barge-in")
             raise

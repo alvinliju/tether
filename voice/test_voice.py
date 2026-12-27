@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
+import types
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import numpy as np
 from fastapi.testclient import TestClient
 
 VOICE_DIR = Path(__file__).resolve().parent
@@ -699,6 +703,139 @@ class OrchestratorTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(by_name["core-hel1"]["tether_agent"])
         self.assertTrue(by_name["core-hel1"]["online"])
         self.assertFalse(by_name["alvin-nix"]["online"])
+
+
+class LocalChotuAndMetricsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_synthesize_chotu_local_encodes_wav_and_caches_backend(self) -> None:
+        init_calls: list[tuple[str, str]] = []
+        voice_calls: list[str] = []
+
+        class FakeOnnxBackend:
+            sample_rate = 24000
+
+            def __init__(self, model_path: str, vocab_path: str) -> None:
+                init_calls.append((model_path, vocab_path))
+
+            def synthesize(self, text: str, voice: str, voice_path: str):
+                return np.linspace(-0.5, 0.5, 480, dtype=np.float32)
+
+        fake_mod = types.ModuleType("chotu_tts")
+        fake_mod.OnnxBackend = FakeOnnxBackend
+        fake_mod.get_onnx_model_path = lambda variant: f"/fake/{variant}.onnx"
+        fake_mod.get_vocab_path = lambda: "/fake/vocab.json"
+
+        def _fake_voice_path(v: str) -> str:
+            voice_calls.append(v)
+            return f"/fake/{v}.npy"
+
+        fake_mod.get_voice_path = _fake_voice_path
+
+        with (
+            patch.dict(sys.modules, {"chotu_tts": fake_mod}),
+            patch.object(server, "_chotu_backend", None),
+            patch.object(server, "_chotu_voice_paths", {}),
+            patch.object(server, "_chotu_available", return_value=True),
+            patch.dict(os.environ, {"TTS_LOCAL_FIRST": "true"}, clear=False),
+        ):
+            audio1, media_type1, backend1 = await server.synthesize_speech(
+                "Hello there.", voice="bf_emma"
+            )
+            audio2, media_type2, backend2 = await server.synthesize_speech(
+                "Second sentence.", voice="bf_emma"
+            )
+
+        self.assertEqual(media_type1, "audio/wav")
+        self.assertEqual(backend1, "chotu-local")
+        self.assertEqual(media_type2, "audio/wav")
+        self.assertEqual(backend2, "chotu-local")
+        self.assertEqual(audio1[:4], b"RIFF")
+        with wave.open(io.BytesIO(audio1), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 24000)
+            self.assertEqual(wf.getnframes(), 480)
+        # Backend and voice path should be cached across calls
+        self.assertEqual(len(init_calls), 1)
+        self.assertEqual(voice_calls, ["bf_emma"])
+
+    async def test_tts_local_first_false_uses_gpu_backend(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"GPU-AUDIO", headers={"content-type": "audio/wav"})
+
+        fake_backends = [{"name": "mac-mlx", "url": "http://100.64.0.10:8000", "load": 0.1}]
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            with (
+                patch.object(server, "_chotu_available", return_value=True),
+                patch.object(server, "_synthesize_chotu_local", return_value=b"RIFF-local") as mock_local,
+                patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=fake_backends)),
+                patch.dict(os.environ, {"TTS_LOCAL_FIRST": "false"}, clear=False),
+            ):
+                audio, media_type, backend = await server.synthesize_speech(
+                    "GPU only.", voice="bf_emma", client=client
+                )
+
+        mock_local.assert_not_called()
+        self.assertEqual(audio, b"GPU-AUDIO")
+        self.assertEqual(media_type, "audio/wav")
+        self.assertEqual(backend, "mac-mlx")
+
+    def test_health_reports_local_tts(self) -> None:
+        client = TestClient(server.app)
+        with (
+            patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=[])),
+            patch.object(server, "_chotu_available", return_value=True),
+        ):
+            for path in ("/voice/health", "/jam/health"):
+                resp = client.get(path)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp.json()["local_tts"], "chotu-tts")
+
+        with (
+            patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=[])),
+            patch.object(server, "_chotu_available", return_value=False),
+        ):
+            for path in ("/voice/health", "/jam/health"):
+                resp = client.get(path)
+                self.assertEqual(resp.status_code, 200)
+                self.assertIsNone(resp.json()["local_tts"])
+
+    def test_websocket_turn_done_includes_latency_metrics(self) -> None:
+        client = TestClient(server.app)
+
+        async def fake_stream_turn(user_text: str, source: str = "voice"):
+            yield {"type": "clause", "text": "All systems nominal."}
+            yield {"type": "final", "text": "All systems nominal.", "action": "chat", "job_id": None}
+
+        with (
+            patch.object(server, "pick_gpu_backends", new=AsyncMock(return_value=[])),
+            patch.object(server, "_chotu_available", return_value=True),
+            patch.object(server, "_synthesize_chotu_local", return_value=b"RIFF-chotu-wav"),
+            patch.object(server, "transcribe_audio", new=AsyncMock(return_value=("status check", "mac-mlx"))),
+            patch.object(server.harness, "stream_turn", side_effect=fake_stream_turn),
+            patch.dict(os.environ, {"TTS_LOCAL_FIRST": "true"}, clear=False),
+        ):
+            with client.websocket_connect("/voice/session") as ws:
+                ws.send_bytes(b"fake-audio-payload")
+                t_msg = ws.receive_json()
+                self.assertEqual(t_msg["type"], "transcript")
+                self.assertEqual(t_msg["text"], "status check")
+                self.assertEqual(ws.receive_json()["type"], "phase")
+                reply = ws.receive_json()
+                self.assertEqual(reply["type"], "reply_text")
+                self.assertEqual(reply["backend"], "chotu-local")
+                self.assertEqual(reply["media_type"], "audio/wav")
+                self.assertFalse(reply["fallback_browser_tts"])
+                self.assertEqual(ws.receive_bytes(), b"RIFF-chotu-wav")
+                done = ws.receive_json()
+                self.assertEqual(done["type"], "turn_done")
+                metrics = done.get("metrics")
+                self.assertIsInstance(metrics, dict)
+                self.assertIsInstance(metrics["stt_ms"], (int, float))
+                self.assertIsInstance(metrics["first_clause_ms"], (int, float))
+                self.assertIsInstance(metrics["tts_first_ms"], (int, float))
+                self.assertIsInstance(metrics["total_ms"], (int, float))
+                self.assertEqual(metrics["tts_backend"], "chotu-local")
 
 
 if __name__ == "__main__":

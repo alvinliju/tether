@@ -7,13 +7,14 @@ let
     if self != null && builtins.hasAttr pkgs.system self.packages
     then self.packages.${pkgs.system}.tether
     else pkgs.tether;
-  voicePython = pkgs.python3.withPackages (ps: [
+  voicePython = pkgs.python312.withPackages (ps: [
     ps.fastapi
     ps.uvicorn
     ps.httpx
     ps.python-multipart
     ps.websockets
-  ]);
+    ps.numpy
+  ] ++ lib.optional (ps ? onnxruntime) ps.onnxruntime);
 in
 {
   options.services.tether = {
@@ -250,7 +251,8 @@ in
         JAM_DB_PATH = "/var/lib/tether/jam.db";
         JAM_MEMORY_DIR = "/var/lib/tether/jam-memory";
         MEMORY_URL = "http://127.0.0.1:${toString cfg.memory.port}";
-        PYTHONPATH = "${cfg.voice.srcDir}/..";
+        LD_LIBRARY_PATH = "${pkgs.stdenv.cc.cc.lib}/lib";
+        PYTHONPATH = "${cfg.voice.srcDir}/..:/var/lib/tether/pydeps";
       };
 
       serviceConfig = {

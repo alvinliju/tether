@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 
-from jam import JamHarness, JamStore, JamTurnEvent
+from jam import JamHarness, JamStore, JamTurnEvent, LocalConversationBrain, classify_tier
 from jam.codex_bridge import CodexAppServerBrain, JamBrain
 from jam.harness import ClauseChunker, sanitize_spoken
 from jam.identity import JamIdentity
@@ -457,35 +457,38 @@ class JamHarnessIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
                 brain = FakeScriptedBrain(
                     responses=[
-                        # Turn 1: Hello, Hi.
-                        ["Hey Alvin! ", "Good to hear you, what are we building?"],
-                        # Turn 2: Who are you?
-                        ["I'm Jam, your always-on sidekick on core-hel1. ", "Sharp opinions, fast hands, zero fluff."],
                         # Turn 3: Multi-step tool call (fleet_status -> natural spoken reply)
                         ['{"tool": "fleet_status", "args": {}}'],
                         ["core-hel1 is online and idle with zero active jobs. ", "Ready whenever you are."],
                     ]
                 )
-                harness = JamHarness(store=store, identity=identity, tools=tools, brain=brain)
+                fast_brain = LocalConversationBrain(base_url="", auto_discover=False)
+                harness = JamHarness(
+                    store=store,
+                    identity=identity,
+                    tools=tools,
+                    brain=brain,
+                    fast_brain=fast_brain,
+                )
 
-                # Turn 1: "Hello, Hi."
+                # Turn 1: "Hello, Hi." (Tier 1 reflex)
                 events_1 = [e async for e in harness.stream_turn("Hello, Hi.", source="voice")]
                 self.assertIsInstance(events_1[0], JamTurnEvent)
                 final_1 = events_1[-1]
                 self.assertEqual(final_1["type"], "final")
                 self.assertEqual(final_1["action"], "chat")
                 self.assertNotIn("\u2014", final_1["text"])
-                self.assertIn("Relevant memories:", brain.prompts_seen[0])
 
-                # Turn 2: "Who are you?" stays in Jam's persona
+                # Turn 2: "Who are you?" stays in Jam's persona (Tier 1 reflex)
                 events_2 = [e async for e in harness.stream_turn("Who are you?", source="voice")]
                 final_2 = events_2[-1]
                 self.assertIn("Jam", final_2["text"])
                 for forbidden in ("Codex", "Claude", "Grok", "language model"):
                     self.assertNotIn(forbidden, final_2["text"])
 
-                # Turn 3: Multi-step tool loop
+                # Turn 3: Multi-step tool loop (Tier 2 fallback to brain with Mem0 context)
                 events_3 = [e async for e in harness.stream_turn("How is the fleet looking?", source="voice")]
+                self.assertIn("Relevant memories:", brain.prompts_seen[0])
                 types_3 = [e["type"] for e in events_3]
                 self.assertIn("tool", types_3)
                 self.assertIn("clause", types_3)
@@ -509,6 +512,325 @@ class JamHarnessIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(health["mem0"]["ok"])
                 self.assertEqual(health["fleet_count"], 1)
                 self.assertEqual(health["thread_id"], "thr_fake_1")
+                self.assertIn("last_metrics", health)
+                self.assertIn("fast_llm", health)
+
+            await harness.close()
+
+
+class RouterAndThreeTierTests(unittest.IsolatedAsyncioTestCase):
+    def test_classify_tier_reflex_conversation_and_deep_work(self) -> None:
+        reflex_cases = [
+            "hi",
+            "Hello, Hi.",
+            "hey jam",
+            "who are you?",
+            "how are you",
+            "thanks",
+            "what machines are online?",
+            "fleet status",
+            "cluster status",
+            "what jobs are running?",
+            "cancel job",
+            "remember that my favorite tea is oolong",
+            "what do you remember about core-hel1?",
+        ]
+        for text in reflex_cases:
+            self.assertEqual(classify_tier(text), "reflex", f"Expected reflex for: {text!r}")
+
+        deep_work_cases = [
+            "build the docker image for tether",
+            "fix the auth bug in server.py",
+            "debug why the websocket disconnects",
+            "refactor router.py to be cleaner",
+            "investigate the slow query",
+            "write code for a rate limiter",
+            "edit the config file",
+            "deploy the latest release",
+            "run tests on the backend",
+            "check CI logs for the last PR",
+            "inspect alvin-nix disk usage",
+            "check memory on core-hel1",
+            "ask codex to add unit tests",
+            "use agy to review the diff",
+            "run this in shell",
+        ]
+        for text in deep_work_cases:
+            self.assertEqual(classify_tier(text), "deep_work", f"Expected deep_work for: {text!r}")
+
+        conversation_cases = [
+            "Tell me a fun fact about octopuses.",
+            "What do you think about mechanical keyboards?",
+            "Let's brainstorm names for a new side project.",
+            "Why is the sky blue?",
+            "How is the fleet looking?",
+        ]
+        for text in conversation_cases:
+            self.assertEqual(classify_tier(text), "conversation", f"Expected conversation for: {text!r}")
+
+    async def test_reflex_turns_instant_zero_llm_and_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JamStore(Path(tmp) / "jam.db")
+            mem0_stored: list[dict[str, Any]] = []
+            canceled_jobs: list[str] = []
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/v1/nodes":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {"hostname": "core-hel1", "tailscale_ip": "100.64.0.1", "status": "online"},
+                            {"hostname": "alvin-nix", "tailscale_ip": "100.64.0.2", "status": "online"},
+                        ],
+                    )
+                if request.url.path == "/v1/jobs" and request.method == "GET":
+                    return httpx.Response(
+                        200,
+                        json=[{"id": "job-77", "name": "codex-fix", "status": "running", "created_at": "2026-12-27T12:00:00Z"}],
+                    )
+                if request.url.path == "/v1/jobs/job-77/cancel" and request.method == "POST":
+                    canceled_jobs.append("job-77")
+                    return httpx.Response(200, json={"ok": True})
+                if request.url.path == "/memory/add":
+                    body = json.loads(request.content.decode("utf-8"))
+                    mem0_stored.append(body)
+                    return httpx.Response(200, json={"id": "mem-99"})
+                if request.url.path == "/memory/search":
+                    return httpx.Response(
+                        200,
+                        json={"results": [{"memory": "Alvin loves cortado coffee."}]},
+                    )
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                identity = JamIdentity(
+                    memory_dir=Path(tmp) / "mem",
+                    memory_url="http://mem0.local",
+                    http_client=client,
+                )
+                tools = ToolRegistry(
+                    store,
+                    identity,
+                    tether_url="http://mem0.local",
+                    http_client=client,
+                    tailscale_bin_finder=lambda: None,
+                )
+                brain = FakeScriptedBrain(responses=[["SHOULD NOT BE CALLED"]])
+                fast_brain = LocalConversationBrain(base_url="", auto_discover=False)
+                harness = JamHarness(
+                    store=store,
+                    identity=identity,
+                    tools=tools,
+                    brain=brain,
+                    fast_brain=fast_brain,
+                )
+
+                # 1. "who are you"
+                ev_who = [e async for e in harness.stream_turn("who are you")]
+                self.assertIn("Jam", ev_who[-1]["text"])
+                self.assertEqual(harness.last_metrics["tier"], "reflex")
+                self.assertLess(harness.last_metrics["total_ms"], 50.0)
+
+                # 2. "what machines are online"
+                ev_fleet = [e async for e in harness.stream_turn("what machines are online")]
+                self.assertEqual(ev_fleet[-1]["action"], "fleet_status")
+                self.assertIn("core-hel1", ev_fleet[-1]["text"])
+                self.assertIn("alvin-nix", ev_fleet[-1]["text"])
+                self.assertEqual(harness.last_metrics["tier"], "reflex")
+                self.assertLess(harness.last_metrics["total_ms"], 50.0)
+
+                # 3. "remember that ..."
+                ev_rem = [e async for e in harness.stream_turn("remember that my favorite coffee is cortado")]
+                self.assertEqual(ev_rem[-1]["action"], "memory_remember")
+                self.assertEqual(len(mem0_stored), 1)
+                self.assertIn("cortado", mem0_stored[0]["text"])
+                self.assertLess(harness.last_metrics["total_ms"], 50.0)
+
+                # 4. "what do you remember about ..."
+                ev_rec = [e async for e in harness.stream_turn("what do you remember about coffee")]
+                self.assertEqual(ev_rec[-1]["action"], "memory_search")
+                self.assertIn("cortado", ev_rec[-1]["text"])
+                self.assertLess(harness.last_metrics["total_ms"], 50.0)
+
+                # 5. "cancel job"
+                ev_cancel = [e async for e in harness.stream_turn("cancel job")]
+                self.assertEqual(ev_cancel[-1]["action"], "cancel_job")
+                self.assertEqual(canceled_jobs, ["job-77"])
+                self.assertLess(harness.last_metrics["total_ms"], 50.0)
+
+                # Zero LLM calls across all reflex turns and full persistence in JamStore.
+                self.assertEqual(len(brain.prompts_seen), 0)
+                turns = store.recent_turns(limit=20)
+                self.assertEqual(len(turns), 10)
+
+            await harness.close()
+
+    async def test_conversation_streams_from_mocked_local_brain_sse(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JamStore(Path(tmp) / "jam.db")
+            sse_requests: list[dict[str, Any]] = []
+            tags_hits = 0
+
+            def ollama_handler(request: httpx.Request) -> httpx.Response:
+                nonlocal tags_hits
+                if request.url.path == "/api/tags":
+                    tags_hits += 1
+                    return httpx.Response(
+                        200,
+                        json={"models": [{"name": "qwen2.5:7b"}, {"name": "llama3.1:70b"}]},
+                    )
+                if request.url.path == "/v1/chat/completions":
+                    body = json.loads(request.content.decode("utf-8"))
+                    sse_requests.append(body)
+                    sse_payload = (
+                        'data: {"choices":[{"delta":{"content":"Octopuses have three hearts. "}}]}\n\n'
+                        'data: {"choices":[{"delta":{"content":"Two pump blood to the gills!"}}]}\n\n'
+                        "data: [DONE]\n\n"
+                    )
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Type": "text/event-stream"},
+                        content=sse_payload.encode("utf-8"),
+                    )
+                if request.url.path == "/v1/nodes":
+                    return httpx.Response(
+                        200,
+                        json=[
+                            {
+                                "hostname": "alvin-nix",
+                                "tailscale_ip": "100.73.5.48",
+                                "status": "online",
+                                "tags": ["voice-gpu"],
+                            }
+                        ],
+                    )
+                if request.url.path == "/v1/jobs":
+                    return httpx.Response(200, json=[])
+                if request.url.path == "/memory/health":
+                    return httpx.Response(200, json={"ok": True})
+                if request.url.path == "/memory/search":
+                    return httpx.Response(200, json={"results": []})
+                return httpx.Response(404)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(ollama_handler)) as client:
+                identity = JamIdentity(
+                    memory_dir=Path(tmp) / "mem",
+                    memory_url="http://tether.local",
+                    http_client=client,
+                )
+                tools = ToolRegistry(
+                    store,
+                    identity,
+                    tether_url="http://tether.local",
+                    http_client=client,
+                    tailscale_bin_finder=lambda: None,
+                )
+                fast_brain = LocalConversationBrain(
+                    base_url="",
+                    http_client=client,
+                    fleet_provider=tools.fleet_status,
+                )
+                brain = FakeScriptedBrain(responses=[["SHOULD NOT FALL BACK"]])
+                harness = JamHarness(
+                    store=store,
+                    identity=identity,
+                    tools=tools,
+                    brain=brain,
+                    fast_brain=fast_brain,
+                )
+
+                events = [e async for e in harness.stream_turn("Tell me a fun fact about octopuses.")]
+                clauses = [e["text"] for e in events if e["type"] == "clause"]
+                self.assertEqual(len(clauses), 2)
+                self.assertEqual(clauses[0], "Octopuses have three hearts.")
+                self.assertEqual(clauses[1], "Two pump blood to the gills!")
+                self.assertEqual(events[-1]["type"], "final")
+                self.assertEqual(len(brain.prompts_seen), 0)
+                self.assertEqual(len(sse_requests), 1)
+                self.assertEqual(sse_requests[0]["model"], "qwen2.5:7b")
+                self.assertTrue(sse_requests[0]["stream"])
+                self.assertEqual(sse_requests[0]["max_tokens"], 160)
+                self.assertEqual(harness.last_metrics["tier"], "conversation")
+
+                # Second turn reuses 30s discovery cache (no extra /api/tags probe).
+                _ = [e async for e in harness.stream_turn("Give me another fun fact.")]
+                self.assertEqual(tags_hits, 1)
+
+                health = await harness.health()
+                self.assertTrue(health["fast_llm"]["available"])
+                self.assertEqual(health["fast_llm"]["model"], "qwen2.5:7b")
+
+            await harness.close()
+
+    async def test_deep_work_emits_immediate_speculative_ack_before_brain(self) -> None:
+        class DelayedBrain(FakeScriptedBrain):
+            def __init__(self, responses: list[list[str]], delay: float = 0.08) -> None:
+                super().__init__(responses)
+                self.delay = delay
+                self.started_at: float | None = None
+
+            async def stream_turn(
+                self,
+                prompt: str,
+                *,
+                system_prompt: str = "",
+                history: list[dict[str, str]] | None = None,
+            ) -> AsyncIterator[str]:
+                self.started_at = asyncio.get_running_loop().time()
+                await asyncio.sleep(self.delay)
+                async for tok in super().stream_turn(
+                    prompt,
+                    system_prompt=system_prompt,
+                    history=history,
+                ):
+                    yield tok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JamStore(Path(tmp) / "jam.db")
+            identity = JamIdentity(memory_dir=Path(tmp) / "mem", memory_url="http://127.0.0.1:1")
+            tools = ToolRegistry(store, identity, tether_url="http://127.0.0.1:1", tailscale_bin_finder=lambda: None)
+            brain = DelayedBrain(
+                responses=[
+                    ["I found the auth bug in server.py and patched it. ", "All tests are green now."],
+                    ["Background refactor finished cleanly."],
+                ],
+                delay=0.06,
+            )
+            fast_brain = LocalConversationBrain(base_url="", auto_discover=False)
+            harness = JamHarness(
+                store=store,
+                identity=identity,
+                tools=tools,
+                brain=brain,
+                fast_brain=fast_brain,
+            )
+
+            seen_events: list[tuple[float, JamTurnEvent]] = []
+            loop = asyncio.get_running_loop()
+            t0 = loop.time()
+            async for ev in harness.stream_turn("Debug and fix the auth bug with codex"):
+                seen_events.append((loop.time() - t0, ev))
+
+            clauses = [(dt, ev["text"]) for dt, ev in seen_events if ev["type"] == "clause"]
+            self.assertGreaterEqual(len(clauses), 2)
+            # First clause is the immediate speculative ack emitted well before DelayedBrain finishes sleeping.
+            self.assertIn("On it", clauses[0][1])
+            self.assertIn("Codex", clauses[0][1])
+            self.assertLess(clauses[0][0], 0.04)
+            self.assertGreaterEqual(clauses[1][0], 0.05)
+            self.assertEqual(harness.last_metrics["tier"], "deep_work")
+            self.assertLess(harness.last_metrics["first_clause_ms"], 40.0)
+
+            # Verify background_deep_work helper invokes callback asynchronously.
+            cb_events: list[JamTurnEvent] = []
+            bg_task = harness.background_deep_work(
+                "Refactor the router module",
+                callback=lambda ev: cb_events.append(ev),
+            )
+            final_bg = await asyncio.wait_for(bg_task, timeout=2.0)
+            self.assertEqual(final_bg["type"], "final")
+            self.assertEqual(len(cb_events), 1)
+            self.assertIn("Background refactor finished cleanly.", cb_events[0]["text"])
 
             await harness.close()
 
