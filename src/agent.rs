@@ -28,6 +28,8 @@ pub struct AgentConfig {
     pub min_idle_secs: i64,
     pub work_dir: PathBuf,
     pub poll_interval_secs: u64,
+    pub auto_voice: bool,
+    pub voice_port: u16,
 }
 
 struct ActiveJobGuard(Arc<AtomicI32>);
@@ -325,6 +327,134 @@ pub fn compute_dynamic_capacity(
     (effective_max, idle_eligible)
 }
 
+fn find_voice_gpu_dir() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("voice-gpu"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            candidates.push(ancestor.join("voice-gpu"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        candidates.push(h.join("Documents/tether/voice-gpu"));
+        candidates.push(h.join("tether/voice-gpu"));
+    }
+    candidates.push(PathBuf::from("/opt/tether-src/voice-gpu"));
+
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("mlx_server.py").is_file() || dir.join("start-gpu-worker.sh").is_file())
+}
+
+async fn voice_health_ok(client: &Client, port: u16) -> bool {
+    let url = format!("http://127.0.0.1:{port}/health");
+    match client.get(&url).timeout(Duration::from_secs(2)).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+async fn spawn_local_voice_worker(
+    client: Client,
+    port: u16,
+    voice_ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+) -> Option<tokio::process::Child> {
+    if voice_health_ok(&client, port).await {
+        tracing::info!(port, "detected existing local voice worker on :{}", port);
+        voice_ready.store(true, Ordering::SeqCst);
+        return None;
+    }
+
+    let Some(voice_dir) = find_voice_gpu_dir() else {
+        tracing::debug!("voice-gpu directory not found; skipping auto voice worker");
+        return None;
+    };
+
+    let child = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        if !voice_dir.join("mlx_server.py").is_file() {
+            return None;
+        }
+        tracing::info!(
+            dir = %voice_dir.display(),
+            port,
+            "Apple Silicon detected: auto-starting MLX voice worker (mlx-whisper + Kokoro-82M)"
+        );
+        tokio::process::Command::new("uv")
+            .args([
+                "run",
+                "--with", "fastapi",
+                "--with", "uvicorn[standard]",
+                "--with", "python-multipart",
+                "--with", "numpy",
+                "--with", "mlx-whisper",
+                "--with", "mlx-audio",
+                "--with", "misaki",
+                "--with", "phonemizer",
+                "uvicorn",
+                "--app-dir",
+            ])
+            .arg(&voice_dir)
+            .args([
+                "mlx_server:app",
+                "--host", "0.0.0.0",
+                "--port", &port.to_string(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()
+    } else if cfg!(target_os = "linux") {
+        let has_nvidia = tokio::process::Command::new("nvidia-smi")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let script = voice_dir.join("start-gpu-worker.sh");
+        if has_nvidia && script.is_file() {
+            tracing::info!(dir = %voice_dir.display(), port, "NVIDIA GPU detected: auto-starting Speaches voice worker");
+            tokio::process::Command::new("bash")
+                .arg(&script)
+                .arg("--no-agent")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let health_client = client.clone();
+    let ready_flag = voice_ready.clone();
+    let drain_flag = draining.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            if drain_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let ok = voice_health_ok(&health_client, port).await;
+            let prev = ready_flag.swap(ok, Ordering::SeqCst);
+            if ok && !prev {
+                tracing::info!(port, "local GPU voice worker is healthy and advertised as tag=voice-gpu");
+            }
+        }
+    });
+
+    child
+}
+
 async fn send_heartbeat(
     client: &Client,
     server_url: &str,
@@ -332,6 +462,7 @@ async fn send_heartbeat(
     cfg: &AgentConfig,
     node_id: &str,
     active_jobs: &AtomicI32,
+    voice_ready: &AtomicBool,
     draining: bool,
 ) -> Option<HeartbeatResponse> {
     let (metrics, (hostname, tailscale_ip)) =
@@ -340,6 +471,18 @@ async fn send_heartbeat(
     let active = active_jobs.load(Ordering::SeqCst);
     let (effective_max, idle_eligible) =
         compute_dynamic_capacity(&metrics, active, cfg, draining);
+
+    let mut tags = cfg.tags.clone();
+    if voice_ready.load(Ordering::SeqCst) {
+        if !tags.iter().any(|t| t == "voice-gpu") {
+            tags.push("voice-gpu".to_string());
+        }
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            && !tags.iter().any(|t| t == "mac-mlx")
+        {
+            tags.push("mac-mlx".to_string());
+        }
+    }
 
     let status = if draining {
         NodeStatus::Draining.as_str().to_string()
@@ -360,7 +503,7 @@ async fn send_heartbeat(
         on_ac_power: metrics.on_ac_power,
         user_idle_secs: metrics.user_idle_secs,
         installed_runners: metrics.installed_runners,
-        tags: cfg.tags.clone(),
+        tags,
         max_concurrency: effective_max,
         active_jobs: active,
         idle_eligible,
@@ -404,6 +547,18 @@ pub async fn run(cfg: AgentConfig) -> Result<(), Box<dyn std::error::Error + Sen
     let client = Client::builder().timeout(Duration::from_secs(30)).build()?;
     let active_jobs = Arc::new(AtomicI32::new(0));
     let draining = Arc::new(AtomicBool::new(false));
+    let voice_ready = Arc::new(AtomicBool::new(false));
+    let _voice_child = if cfg.auto_voice {
+        spawn_local_voice_worker(
+            client.clone(),
+            cfg.voice_port,
+            voice_ready.clone(),
+            draining.clone(),
+        )
+        .await
+    } else {
+        None
+    };
     let poll_secs = if cfg.poll_interval_secs == 0 {
         5
     } else {
@@ -432,6 +587,7 @@ pub async fn run(cfg: AgentConfig) -> Result<(), Box<dyn std::error::Error + Sen
                     &cfg,
                     &node_id,
                     &active_jobs,
+                    &voice_ready,
                     is_draining,
                 ).await {
                     if !is_draining {
@@ -462,6 +618,7 @@ pub async fn run(cfg: AgentConfig) -> Result<(), Box<dyn std::error::Error + Sen
                     &cfg,
                     &node_id,
                     &active_jobs,
+                    &voice_ready,
                     true,
                 ).await;
                 break;
@@ -505,6 +662,8 @@ mod tests {
             min_idle_secs: 0,
             work_dir: PathBuf::from("/tmp"),
             poll_interval_secs: 5,
+            auto_voice: false,
+            voice_port: 8000,
         }
     }
 

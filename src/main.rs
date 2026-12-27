@@ -93,6 +93,14 @@ enum Commands {
         /// Heartbeat and poll interval in seconds
         #[arg(long, default_value_t = 5)]
         poll_secs: u64,
+
+        /// Disable automatic GPU/MLX voice worker startup on this node
+        #[arg(long, default_value_t = false)]
+        no_voice_worker: bool,
+
+        /// Port for the auto-started local GPU/MLX voice worker
+        #[arg(long, default_value_t = 8000)]
+        voice_port: u16,
     },
 
     /// List registered nodes and online Tailscale peers
@@ -279,6 +287,8 @@ async fn main() {
             min_idle_secs,
             work_dir,
             poll_secs,
+            no_voice_worker,
+            voice_port,
         } => {
             let cfg = agent::AgentConfig {
                 server_url: cli.server,
@@ -292,6 +302,8 @@ async fn main() {
                 min_idle_secs,
                 work_dir: resolve_work_dir(work_dir),
                 poll_interval_secs: poll_secs,
+                auto_voice: !no_voice_worker,
+                voice_port,
             };
             agent::run(cfg).await
         }
