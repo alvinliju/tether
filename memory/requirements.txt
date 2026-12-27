@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+httpx
+
+# Optional zero-API-key backends (service falls back to built-in SQLite + hybrid TF-IDF if absent):
+# mem0ai
+# fastembed
+# psycopg[binary]

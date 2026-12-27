@@ -1,0 +1,28 @@
+services:
+  tether-sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tether-sandbox:latest
+    container_name: tether-sandbox
+    restart: unless-stopped
+    shm_size: "2gb"
+    ports:
+      # noVNC browser UI (bind to Tailscale IP or protect with tailscale0 firewall rule)
+      - "${NOVNC_BIND:-0.0.0.0}:6080:6080"
+      # Chrome DevTools Protocol for Playwright MCP (loopback only on host)
+      - "127.0.0.1:9222:9222"
+    environment:
+      DISPLAY: ":99"
+      SCREEN_RESOLUTION: "${SCREEN_RESOLUTION:-1920x1080x24}"
+      TETHER_SERVER: "${TETHER_SERVER:-}"
+      TETHER_TOKEN: "${TETHER_TOKEN:-}"
+      SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
+      SLACK_TEAM_ID: "${SLACK_TEAM_ID:-}"
+    volumes:
+      - agent-home:/home/agent
+      # Uncomment to mount a host-built tether binary into the sandbox:
+      # - /usr/local/bin/tether:/usr/local/bin/tether:ro
+
+volumes:
+  agent-home:

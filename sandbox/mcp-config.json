@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp",
+        "--cdp-endpoint",
+        "http://127.0.0.1:9222"
+      ],
+      "description": "Drives the persistent logged-in Chromium session inside the sandbox over CDP"
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/home/agent/workspace"
+      ],
+      "description": "Scoped filesystem access to the sandbox workspace"
+    },
+    "slack": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-slack"
+      ],
+      "env": {
+        "SLACK_BOT_TOKEN": "${SLACK_BOT_TOKEN}",
+        "SLACK_TEAM_ID": "${SLACK_TEAM_ID}"
+      },
+      "description": "Env-driven Slack MCP server"
+    },
+    "tether-memory": {
+      "url": "http://127.0.0.1:7422",
+      "transport": "http",
+      "description": "Tether memory server endpoint (http://127.0.0.1:7422)"
+    }
+  }
+}

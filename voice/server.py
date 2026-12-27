@@ -33,10 +33,23 @@ logging.basicConfig(
 PWA_DIR = Path(__file__).resolve().parent / "pwa"
 GPU_TIMEOUT = httpx.Timeout(connect=2.0, read=15.0, write=10.0, pool=2.0)
 TETHER_TIMEOUT = httpx.Timeout(connect=2.0, read=6.0, write=6.0, pool=2.0)
+MEMORY_TIMEOUT = httpx.Timeout(connect=0.5, read=1.0, write=1.0, pool=0.5)
+MEMORY_URL = os.getenv("MEMORY_URL", "http://127.0.0.1:7422")
 
 
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def memory_url() -> str:
+    raw = os.getenv("MEMORY_URL")
+    if raw is None:
+        return MEMORY_URL.strip().rstrip("/")
+    return raw.strip().rstrip("/")
+
+
+def memory_user_id() -> str:
+    return _env("MEMORY_USER_ID", "alvin") or "alvin"
 
 
 def tether_server_url() -> str:
@@ -349,6 +362,17 @@ _EXPLICIT_DISPATCH_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^shell[,:\s]+(.+)$", re.I), "shell"),
 ]
 
+_REMEMBER_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"^(?:please\s+)?remember\s+that\s+(.+)$", re.I),
+    re.compile(r"^(?:please\s+)?remember[,:\s]+(.+)$", re.I),
+]
+
+_RECALL_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"^(?:please\s+)?what\s+do\s+you\s+remember(?:\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
+    re.compile(r"^(?:please\s+)?do\s+you\s+remember(?:\s+anything\s+about|\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
+    re.compile(r"^(?:please\s+)?recall(?:\s+anything\s+about|\s+about)?\s+(.+?)[\?\.\!]*$", re.I),
+]
+
 _STATUS_RE = re.compile(
     r"\b(status|nodes?|machines?|cluster|what'?s\s+online|who(?:'s|\s+is)\s+online|online\s+nodes?)\b",
     re.I,
@@ -381,7 +405,84 @@ def _short_job_name(prompt: str, runner: str) -> str:
     return f"voice-{snippet[:42]}"
 
 
-async def route_intent(text: str, client: httpx.AsyncClient | None = None) -> IntentResult:
+def _match_remember(text: str) -> str | None:
+    for pattern in _REMEMBER_PATTERNS:
+        m = pattern.match(text)
+        if m:
+            fact = m.group(1).strip()
+            if fact:
+                return fact
+    return None
+
+
+def _match_recall(text: str) -> str | None:
+    for pattern in _RECALL_PATTERNS:
+        m = pattern.match(text)
+        if m:
+            query = m.group(1).strip()
+            if query:
+                return query
+    return None
+
+
+def _format_spoken_memories(query: str, results: list[dict[str, Any]]) -> str:
+    texts = [str(item.get("text") or "").strip() for item in results if isinstance(item, dict)]
+    texts = [t for t in texts if t]
+    if not texts:
+        return f"I don't have any memories about {query}."
+    formatted: list[str] = []
+    for t in texts[:3]:
+        if t[-1] not in ".!?":
+            t = f"{t}."
+        formatted.append(t)
+    return f"Here's what I remember: {' '.join(formatted)}"
+
+
+async def _fetch_relevant_memories(
+    query: str,
+    limit: int = 3,
+    memory_client: httpx.AsyncClient | None = None,
+) -> list[str]:
+    """Best-effort memory lookup (1s cap) for enriching dispatched agent prompts."""
+    mem_base = memory_url()
+    if not mem_base or not query.strip():
+        return []
+
+    own_mem_client = memory_client is None
+    cli = httpx.AsyncClient(timeout=MEMORY_TIMEOUT) if own_mem_client else memory_client
+    try:
+        resp = await asyncio.wait_for(
+            cli.post(
+                f"{mem_base}/memory/search",
+                json={"query": query, "user_id": memory_user_id(), "limit": limit},
+            ),
+            timeout=1.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_results = payload.get("results") if isinstance(payload, dict) else []
+        if not isinstance(raw_results, list):
+            return []
+        memories: list[str] = []
+        for item in raw_results[:limit]:
+            if isinstance(item, dict):
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    memories.append(txt)
+        return memories
+    except Exception as exc:
+        logger.debug("Best-effort memory lookup skipped: %s", exc)
+        return []
+    finally:
+        if own_mem_client:
+            await cli.aclose()
+
+
+async def route_intent(
+    text: str,
+    client: httpx.AsyncClient | None = None,
+    memory_client: httpx.AsyncClient | None = None,
+) -> IntentResult:
     """Route a spoken or typed command against the Tether server."""
     cleaned = re.sub(r"\s+", " ", (text or "").strip())
     if not cleaned:
@@ -404,7 +505,73 @@ async def route_intent(text: str, client: httpx.AsyncClient | None = None) -> In
         explicit = _match_explicit_dispatch(cleaned)
         if explicit is not None:
             runner, prompt = explicit
-            return await _dispatch_job(client, base, headers, runner, prompt)
+            return await _dispatch_job(
+                client, base, headers, runner, prompt, memory_client=memory_client
+            )
+
+        # 1b. Memory: store a fact ("remember that ..." / "remember ...")
+        remember_fact = _match_remember(cleaned)
+        if remember_fact is not None:
+            mem_base = memory_url()
+            if not mem_base:
+                return IntentResult(
+                    reply="Memory service is not configured.",
+                    action="error",
+                )
+            mem_cli = memory_client or client
+            try:
+                resp = await mem_cli.post(
+                    f"{mem_base}/memory/add",
+                    json={
+                        "text": remember_fact,
+                        "user_id": memory_user_id(),
+                        "source": "voice",
+                    },
+                )
+                resp.raise_for_status()
+                return IntentResult(
+                    reply="Got it, I'll remember that.",
+                    action="memory_add",
+                )
+            except Exception as exc:
+                logger.warning("Memory add failed: %s", exc)
+                return IntentResult(
+                    reply="I couldn't reach the memory service right now.",
+                    action="error",
+                )
+
+        # 1c. Memory: recall ("what do you remember about ..." / "recall ...")
+        recall_query = _match_recall(cleaned)
+        if recall_query is not None:
+            mem_base = memory_url()
+            if not mem_base:
+                return IntentResult(
+                    reply="Memory service is not configured.",
+                    action="error",
+                )
+            mem_cli = memory_client or client
+            try:
+                resp = await mem_cli.post(
+                    f"{mem_base}/memory/search",
+                    json={
+                        "query": recall_query,
+                        "user_id": memory_user_id(),
+                        "limit": 3,
+                    },
+                )
+                resp.raise_for_status()
+                payload = resp.json() if resp.content else {}
+                results = payload.get("results", []) if isinstance(payload, dict) else []
+                return IntentResult(
+                    reply=_format_spoken_memories(recall_query, results),
+                    action="memory_search",
+                )
+            except Exception as exc:
+                logger.warning("Memory search failed: %s", exc)
+                return IntentResult(
+                    reply="I couldn't reach the memory service right now.",
+                    action="error",
+                )
 
         # 2. Cancel latest active job
         if _CANCEL_RE.search(cleaned):
@@ -485,7 +652,12 @@ async def route_intent(text: str, client: httpx.AsyncClient | None = None) -> In
 
         # 5. Default: dispatch as a coding task to default runner (codex)
         return await _dispatch_job(
-            client, base, headers, default_dispatch_runner(), cleaned
+            client,
+            base,
+            headers,
+            default_dispatch_runner(),
+            cleaned,
+            memory_client=memory_client,
         )
 
     except httpx.HTTPStatusError as exc:
@@ -511,12 +683,18 @@ async def _dispatch_job(
     headers: dict[str, str],
     runner: str,
     prompt: str,
+    memory_client: httpx.AsyncClient | None = None,
 ) -> IntentResult:
     name = _short_job_name(prompt, runner)
+    full_prompt = prompt
+    memories = await _fetch_relevant_memories(prompt, limit=3, memory_client=memory_client)
+    if memories:
+        context_lines = "\n".join(f"- {m}" for m in memories)
+        full_prompt = f"{prompt}\n\nRelevant memories:\n{context_lines}"
     payload = {
         "name": name,
         "runner": runner,
-        "prompt": prompt,
+        "prompt": full_prompt,
     }
     resp = await client.post(f"{base}/v1/jobs", headers=headers, json=payload)
     resp.raise_for_status()
